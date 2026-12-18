@@ -1,4 +1,4 @@
-use crate::telemetry::filter_engine::AtomicDropCounters;
+use crate::telemetry::realtime_metrics::{SlidingDropWindow, Window60sStats};
 use crate::telemetry::types::{DropReason, GatewayId, GatewayKey, TopicPrefix};
 use ahash::RandomState;
 use compact_str::CompactString;
@@ -124,10 +124,52 @@ pub struct GatewayRuntimeState {
     pub accepted_packets: AtomicU64,
     pub current_pps: AtomicU64,
     pub peak_pps: AtomicU64,
+    pub peak_pps_60s: AtomicU64,
+    pub accepted_60s: AtomicU64,
+    pub dropped_60s: AtomicU64,
+    pub total_60s: AtomicU64,
     pub active_macs: AtomicU64,
-    pub drops: AtomicDropCounters,
+    pub drops: SlidingDropWindow,
     pub bucket: TokenBucket,
     dirty_sync: AtomicBool,
+}
+
+impl GatewayRuntimeState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        key: GatewayKey,
+        db_id: Option<i64>,
+        alias: &str,
+        zone: &str,
+        meta: GatewayMeta,
+        status: GatewayStatus,
+        default_rate_limit_pps: u32,
+        now_ms: u64,
+        dirty_sync: bool,
+    ) -> Self {
+        Self {
+            key,
+            db_id,
+            alias: parking_lot::RwLock::new(CompactString::from(alias)),
+            zone: parking_lot::RwLock::new(CompactString::from(zone)),
+            meta: parking_lot::RwLock::new(meta),
+            status: parking_lot::RwLock::new(status),
+            last_seen_ms: AtomicU64::new(now_ms),
+            last_heartbeat_ms: AtomicU64::new(now_ms),
+            total_packets: AtomicU64::new(0),
+            accepted_packets: AtomicU64::new(0),
+            current_pps: AtomicU64::new(0),
+            peak_pps: AtomicU64::new(0),
+            peak_pps_60s: AtomicU64::new(0),
+            accepted_60s: AtomicU64::new(0),
+            dropped_60s: AtomicU64::new(0),
+            total_60s: AtomicU64::new(0),
+            active_macs: AtomicU64::new(0),
+            drops: SlidingDropWindow::default(),
+            bucket: TokenBucket::new(default_rate_limit_pps, now_ms),
+            dirty_sync: AtomicBool::new(dirty_sync),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -157,9 +199,14 @@ pub struct GatewaySummaryView {
     pub firm_ver: String,
     pub current_pps: u64,
     pub peak_pps: u64,
+    pub peak_pps_60s: u64,
     pub total_packets: u64,
     pub accepted_packets: u64,
     pub dropped_packets: u64,
+    pub accepted_60s: u64,
+    pub dropped_60s: u64,
+    pub accept_pct_label: String,
+    pub accept_pct_tone: &'static str,
     pub active_macs: u64,
     pub last_seen_ago: String,
 }
@@ -197,24 +244,17 @@ impl GatewayFleet {
             return false;
         }
 
-        let created = GatewayRuntimeState {
-            key: key.clone(),
-            db_id: None,
-            alias: parking_lot::RwLock::new(CompactString::const_new("")),
-            zone: parking_lot::RwLock::new(CompactString::const_new("")),
-            meta: parking_lot::RwLock::new(GatewayMeta::default()),
-            status: parking_lot::RwLock::new(GatewayStatus::Online),
-            last_seen_ms: AtomicU64::new(now_ms),
-            last_heartbeat_ms: AtomicU64::new(now_ms),
-            total_packets: AtomicU64::new(0),
-            accepted_packets: AtomicU64::new(0),
-            current_pps: AtomicU64::new(0),
-            peak_pps: AtomicU64::new(0),
-            active_macs: AtomicU64::new(0),
-            drops: AtomicDropCounters::default(),
-            bucket: TokenBucket::new(self.default_rate_limit_pps, now_ms),
-            dirty_sync: AtomicBool::new(true),
-        };
+        let created = GatewayRuntimeState::new(
+            key.clone(),
+            None,
+            "",
+            "",
+            GatewayMeta::default(),
+            GatewayStatus::Online,
+            self.default_rate_limit_pps,
+            now_ms,
+            true,
+        );
         let is_new = self.gateways.insert(key.clone(), created).is_none();
         if is_new {
             self.enqueue_sync(GatewayDiscoveryUpdate {
@@ -316,7 +356,7 @@ impl GatewayFleet {
         let allowed = gw.bucket.try_consume(frame_count, now_ms);
         if !allowed {
             gw.drops
-                .increment_by(DropReason::RateBufferOverflow, frame_count);
+                .record(DropReason::RateBufferOverflow, frame_count, now_ms);
         }
         allowed
     }
@@ -327,9 +367,9 @@ impl GatewayFleet {
         }
     }
 
-    pub fn record_drop(&self, key: &GatewayKey, reason: DropReason) {
+    pub fn record_drop(&self, key: &GatewayKey, reason: DropReason, now_ms: u64) {
         if let Some(gw) = self.gateways.get(key) {
-            gw.drops.increment(reason);
+            gw.drops.record(reason, 1, now_ms);
         }
     }
 
@@ -355,24 +395,17 @@ impl GatewayFleet {
         }
         self.gateways.insert(
             key.clone(),
-            GatewayRuntimeState {
+            GatewayRuntimeState::new(
                 key,
-                db_id: Some(db_id),
-                alias: parking_lot::RwLock::new(CompactString::from(alias)),
-                zone: parking_lot::RwLock::new(CompactString::from(zone)),
-                meta: parking_lot::RwLock::new(meta),
-                status: parking_lot::RwLock::new(status),
-                last_seen_ms: AtomicU64::new(now_ms),
-                last_heartbeat_ms: AtomicU64::new(now_ms),
-                total_packets: AtomicU64::new(0),
-                accepted_packets: AtomicU64::new(0),
-                current_pps: AtomicU64::new(0),
-                peak_pps: AtomicU64::new(0),
-                active_macs: AtomicU64::new(0),
-                drops: AtomicDropCounters::default(),
-                bucket: TokenBucket::new(self.default_rate_limit_pps, now_ms),
-                dirty_sync: AtomicBool::new(false),
-            },
+                Some(db_id),
+                alias,
+                zone,
+                meta,
+                status,
+                self.default_rate_limit_pps,
+                now_ms,
+                false,
+            ),
         );
     }
 
@@ -400,10 +433,20 @@ impl GatewayFleet {
         }
     }
 
-    pub fn update_rate_snapshot(&self, key: &GatewayKey, pps: u64, active_macs: u64) {
+    pub fn update_rate_snapshot(
+        &self,
+        key: &GatewayKey,
+        pps: u64,
+        active_macs: u64,
+        win: Window60sStats,
+    ) {
         if let Some(gw) = self.gateways.get(key) {
             gw.current_pps.store(pps, Ordering::Relaxed);
             let _ = gw.peak_pps.fetch_max(pps, Ordering::Relaxed);
+            gw.peak_pps_60s.store(win.peak_pps_60s, Ordering::Relaxed);
+            gw.accepted_60s.store(win.accepted_60s, Ordering::Relaxed);
+            gw.dropped_60s.store(win.dropped_60s, Ordering::Relaxed);
+            gw.total_60s.store(win.total_60s, Ordering::Relaxed);
             gw.active_macs.store(active_macs, Ordering::Relaxed);
         }
     }
@@ -415,6 +458,10 @@ impl GatewayFleet {
             entry.accepted_packets.store(0, Ordering::Relaxed);
             entry.current_pps.store(0, Ordering::Relaxed);
             entry.peak_pps.store(0, Ordering::Relaxed);
+            entry.peak_pps_60s.store(0, Ordering::Relaxed);
+            entry.accepted_60s.store(0, Ordering::Relaxed);
+            entry.dropped_60s.store(0, Ordering::Relaxed);
+            entry.total_60s.store(0, Ordering::Relaxed);
             entry.active_macs.store(0, Ordering::Relaxed);
             entry.drops.reset();
         }
@@ -438,6 +485,11 @@ impl GatewayFleet {
                 } else {
                     alias.clone()
                 };
+                let accepted_60s = gw.accepted_60s.load(Ordering::Relaxed);
+                let dropped_60s = gw.dropped_60s.load(Ordering::Relaxed);
+                let total_60s = gw.total_60s.load(Ordering::Relaxed);
+                let win_view =
+                    Window60sStats::from_tuples([(total_60s, accepted_60s, dropped_60s)]);
                 GatewaySummaryView {
                     key: gw.key.composite().to_string(),
                     prefix: gw.key.prefix.to_string(),
@@ -453,9 +505,14 @@ impl GatewayFleet {
                     firm_ver: non_empty_or(meta.firm_ver.as_str(), "-"),
                     current_pps: gw.current_pps.load(Ordering::Relaxed),
                     peak_pps: gw.peak_pps.load(Ordering::Relaxed),
+                    peak_pps_60s: gw.peak_pps_60s.load(Ordering::Relaxed),
                     total_packets: gw.total_packets.load(Ordering::Relaxed),
                     accepted_packets: gw.accepted_packets.load(Ordering::Relaxed),
-                    dropped_packets: gw.drops.total(),
+                    dropped_packets: gw.drops.window_60s_total(now_ms),
+                    accepted_60s,
+                    dropped_60s,
+                    accept_pct_label: win_view.acceptance_label(),
+                    accept_pct_tone: win_view.acceptance_tone(),
                     active_macs: gw.active_macs.load(Ordering::Relaxed),
                     last_seen_ago: format_ago(ago_sec),
                 }
@@ -487,17 +544,24 @@ impl GatewayFleet {
         self.gateways.iter().map(|e| e.key().clone()).collect()
     }
 
-    pub fn drop_snapshot(&self, key: Option<&GatewayKey>) -> [u64; 8] {
+    pub fn monotonic_drop_total(&self, key: &GatewayKey) -> u64 {
+        self.gateways
+            .get(key)
+            .map(|g| g.drops.monotonic_snapshot().iter().sum())
+            .unwrap_or(0)
+    }
+
+    pub fn drop_snapshot(&self, key: Option<&GatewayKey>, now_ms: u64) -> [u64; 8] {
         match key {
             Some(k) => self
                 .gateways
                 .get(k)
-                .map(|g| g.drops.snapshot())
+                .map(|g| g.drops.window_60s_snapshot(now_ms))
                 .unwrap_or([0; 8]),
             None => {
                 let mut sum = [0u64; 8];
                 for entry in self.gateways.iter() {
-                    let s = entry.drops.snapshot();
+                    let s = entry.drops.window_60s_snapshot(now_ms);
                     for (acc, v) in sum.iter_mut().zip(s.iter()) {
                         *acc = acc.saturating_add(*v);
                     }

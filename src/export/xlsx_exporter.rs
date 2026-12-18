@@ -1,8 +1,10 @@
 use crate::security::csv_sanitizer::sanitize_formula_text;
 use crate::telemetry::gateway_fleet::{GatewayFleet, current_epoch_ms};
 use crate::telemetry::reader::fleet::ReaderFleet;
-use crate::telemetry::reader::registry::{ReaderBeaconKey, ReaderBeaconRegistry};
-use crate::telemetry::registry::BeaconRegistry;
+use crate::telemetry::reader::registry::{
+    ReaderBeaconKey, ReaderBeaconRegistry, entry_rate_ppm as reader_entry_rate_ppm,
+};
+use crate::telemetry::registry::{BeaconRegistry, entry_rate_ppm};
 use crate::telemetry::types::{GatewayKey, MacAddress};
 use rust_xlsxwriter::{Format, Workbook};
 
@@ -59,12 +61,13 @@ fn write_reader_beacons_sheet(
         "Major",
         "Minor",
         "RSSI (dBm)",
-        "Packets",
+        "Rate (pkt/min)",
     ];
     for (col, title) in headers.iter().enumerate() {
         let _ = ws.write_string_with_format(0, col as u16, *title, header_fmt);
     }
 
+    let now_ms = current_epoch_ms();
     let entries = registry.export_snapshot(scope);
     for (row_idx, entry) in entries.iter().enumerate() {
         let r = (row_idx + 1) as u32;
@@ -77,7 +80,7 @@ fn write_reader_beacons_sheet(
         let _ = ws.write_number(r, 3, f64::from(entry.key.major));
         let _ = ws.write_number(r, 4, f64::from(entry.key.minor));
         let _ = ws.write_number(r, 5, f64::from(entry.best_active_rssi));
-        let _ = ws.write_number(r, 6, entry.total_packets as f64);
+        let _ = ws.write_number(r, 6, f64::from(reader_entry_rate_ppm(entry, scope, now_ms)));
     }
     Ok(())
 }
@@ -95,9 +98,10 @@ fn write_readers_sheet(
         "Last HB",
         "Last Seen",
         "Rate (pkt/s)",
-        "Peak (pkt/s)",
-        "Accepted",
-        "Dropped",
+        "Peak (60s)",
+        "Accept (60s)",
+        "Dropped (60s)",
+        "Accept %",
         "iBeacons",
     ];
     for (col, title) in headers.iter().enumerate() {
@@ -112,10 +116,11 @@ fn write_readers_sheet(
         let _ = ws.write_string(r, 2, sanitize_formula_text(&rdr.last_hb_ago));
         let _ = ws.write_string(r, 3, sanitize_formula_text(&rdr.last_seen_ago));
         let _ = ws.write_number(r, 4, rdr.current_pps as f64);
-        let _ = ws.write_number(r, 5, rdr.peak_pps as f64);
-        let _ = ws.write_number(r, 6, rdr.accepted_packets as f64);
-        let _ = ws.write_number(r, 7, rdr.dropped_packets as f64);
-        let _ = ws.write_number(r, 8, rdr.active_beacons as f64);
+        let _ = ws.write_number(r, 5, rdr.peak_pps_60s as f64);
+        let _ = ws.write_number(r, 6, rdr.accepted_60s as f64);
+        let _ = ws.write_number(r, 7, rdr.dropped_60s as f64);
+        let _ = ws.write_string(r, 8, sanitize_formula_text(&rdr.accept_pct_label));
+        let _ = ws.write_number(r, 9, rdr.active_beacons as f64);
     }
     Ok(())
 }
@@ -170,7 +175,7 @@ fn write_beacons_sheet(
         "MAC Address",
         "Protocol",
         "RSSI (dBm)",
-        "Packets",
+        "Rate (pkt/min)",
         "UUID / Namespace",
         "Major",
         "Minor",
@@ -180,6 +185,7 @@ fn write_beacons_sheet(
         let _ = ws.write_string_with_format(0, col as u16, *title, header_fmt);
     }
 
+    let now_ms = current_epoch_ms();
     let entries = registry.export_snapshot(scope);
     for (row_idx, entry) in entries.iter().enumerate() {
         let r = (row_idx + 1) as u32;
@@ -202,7 +208,7 @@ fn write_beacons_sheet(
         let _ = ws.write_string(r, 4, sanitize_formula_text(&entry.mac.to_string()));
         let _ = ws.write_string(r, 5, sanitize_formula_text(entry.primary_protocol.label()));
         let _ = ws.write_number(r, 6, f64::from(entry.best_active_rssi));
-        let _ = ws.write_number(r, 7, entry.total_packets as f64);
+        let _ = ws.write_number(r, 7, f64::from(entry_rate_ppm(entry, scope, now_ms)));
         let _ = ws.write_string(
             r,
             8,
@@ -248,9 +254,10 @@ fn write_gateways_sheet(
         "IP Address",
         "Firmware",
         "Rate (pkt/s)",
-        "Peak (pkt/s)",
-        "Accepted",
-        "Dropped",
+        "Peak (60s)",
+        "Accept (60s)",
+        "Dropped (60s)",
+        "Accept %",
     ];
     for (col, title) in headers.iter().enumerate() {
         let _ = ws.write_string_with_format(0, col as u16, *title, header_fmt);
@@ -268,9 +275,10 @@ fn write_gateways_sheet(
         let _ = ws.write_string(r, 6, sanitize_formula_text(&gw.ip_addr));
         let _ = ws.write_string(r, 7, sanitize_formula_text(&gw.firm_ver));
         let _ = ws.write_number(r, 8, gw.current_pps as f64);
-        let _ = ws.write_number(r, 9, gw.peak_pps as f64);
-        let _ = ws.write_number(r, 10, gw.accepted_packets as f64);
-        let _ = ws.write_number(r, 11, gw.dropped_packets as f64);
+        let _ = ws.write_number(r, 9, gw.peak_pps_60s as f64);
+        let _ = ws.write_number(r, 10, gw.accepted_60s as f64);
+        let _ = ws.write_number(r, 11, gw.dropped_60s as f64);
+        let _ = ws.write_string(r, 12, sanitize_formula_text(&gw.accept_pct_label));
     }
     Ok(())
 }

@@ -142,12 +142,13 @@ impl WorkerPool {
     }
 
     pub fn dispatch(&self, packet: RawMqttPacket) {
+        let received_ms = packet.received_ms;
         let prefixes = self.allowed_prefixes.read();
         let reader_policy = self.reader_policy.read();
         let Some(demuxed) = demux_mqtt_topic_with_reader(&packet.topic, &prefixes, &reader_policy)
         else {
             self.registry
-                .record_drop_counter_only(DropReason::TopicAnomaly, 1);
+                .record_drop_counter_only(DropReason::TopicAnomaly, 1, received_ms);
             return;
         };
         drop(prefixes);
@@ -179,11 +180,14 @@ impl WorkerPool {
                 DemuxedTopic::ReaderData | DemuxedTopic::ReaderHeartbeat => {
                     self.reader
                         .registry
-                        .record_drop_counter_only(DropReason::RateBufferOverflow);
+                        .record_drop_counter_only(DropReason::RateBufferOverflow, received_ms);
                 }
                 _ => {
-                    self.registry
-                        .record_drop_counter_only(DropReason::RateBufferOverflow, 1);
+                    self.registry.record_drop_counter_only(
+                        DropReason::RateBufferOverflow,
+                        1,
+                        received_ms,
+                    );
                 }
             }
         }
@@ -237,7 +241,7 @@ pub fn process_raw_packet_with_reader(
         demux_mqtt_topic_with_reader(&pkt.topic, &prefixes, reader_policy)
     };
     let Some(demuxed) = demuxed else {
-        registry.record_drop_counter_only(DropReason::TopicAnomaly, 1);
+        registry.record_drop_counter_only(DropReason::TopicAnomaly, 1, pkt.received_ms);
         return;
     };
 
@@ -358,7 +362,9 @@ fn handle_reader_data(payload: &[u8], now_ms: u64, state: &ReaderTelemetryState)
 
     let rules = state.filter_rules.read().clone();
     if let Err(reason) = rules.evaluate(&frame) {
-        state.fleet.record_drop(frame.reader_code.as_str(), reason);
+        state
+            .fleet
+            .record_drop(frame.reader_code.as_str(), reason, now_ms);
         state.registry.record_dropped(ReaderDropRecord {
             reader_code: frame.reader_code.as_str(),
             major: Some(frame.major),
@@ -385,7 +391,7 @@ fn handle_data_batch(
     filter_rules: &parking_lot::RwLock<ActiveFilterRules>,
 ) {
     if !fleet.ensure_gateway(prefix, gateway_id, now_ms) {
-        registry.record_drop_counter_only(DropReason::TopicAnomaly, 1);
+        registry.record_drop_counter_only(DropReason::TopicAnomaly, 1, now_ms);
         return;
     }
 
@@ -397,15 +403,16 @@ fn handle_data_batch(
             -99,
             DropReason::MalformedFrame,
             format_compact!("batch_len={}", payload.len()),
+            now_ms,
         );
-        fleet.record_drop(&gw_key, DropReason::MalformedFrame);
+        fleet.record_drop(&gw_key, DropReason::MalformedFrame, now_ms);
         return;
     };
 
     let frame_count = (payload.len() / 44) as u64;
     registry.record_received(frame_count);
     if !fleet.allow_data_batch(&gw_key, frame_count, now_ms) {
-        registry.record_drop_counter_only(DropReason::RateBufferOverflow, frame_count);
+        registry.record_drop_counter_only(DropReason::RateBufferOverflow, frame_count, now_ms);
         return;
     }
 
@@ -418,13 +425,14 @@ fn handle_data_batch(
             Err(_) => {
                 let mac = MacAddress([chunk[4], chunk[5], chunk[6], chunk[7], chunk[8], chunk[9]]);
                 let rssi = chunk[11] as i8;
-                fleet.record_drop(&gw_key, DropReason::MalformedFrame);
+                fleet.record_drop(&gw_key, DropReason::MalformedFrame, now_ms);
                 registry.record_dropped(
                     &gw_key,
                     mac,
                     rssi,
                     DropReason::MalformedFrame,
                     format_compact!("ad_len={}", chunk[12]),
+                    now_ms,
                 );
                 continue;
             }
@@ -432,13 +440,14 @@ fn handle_data_batch(
 
         let decoded = decode_ble_frame(&frame);
         if let Err(reason) = rules.evaluate(&frame, &decoded, now_epoch) {
-            fleet.record_drop(&gw_key, reason);
+            fleet.record_drop(&gw_key, reason, now_ms);
             registry.record_dropped(
                 &gw_key,
                 frame.mac,
                 frame.rssi.0,
                 reason,
                 format_compact!("{} · {} dBm", decoded.protocol.code(), frame.rssi.0),
+                now_ms,
             );
             continue;
         }

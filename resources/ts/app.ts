@@ -113,7 +113,11 @@ function bootDashboard(): void {
   const rssiEmptyText =
     viewCfg?.dataset.rssiEmpty ?? 'Select a MAC address or wait for incoming advertisements';
 
-  perfChart = new PerfChartCanvas(perfEl, initialPerf);
+  perfChart = new PerfChartCanvas(
+    perfEl,
+    initialPerf,
+    document.getElementById('perfChartTooltip'),
+  );
   rssiChart = new RssiOverlayCanvas(
     rssiEl,
     document.getElementById('rssiStatsStrip'),

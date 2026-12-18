@@ -1,7 +1,11 @@
 use crate::telemetry::ble_decoder::DecodedBeacon;
-use crate::telemetry::filter_engine::{AtomicDropCounters, DroppedFrameItem};
+use crate::telemetry::filter_engine::DroppedFrameItem;
 use crate::telemetry::frame44::{MqttBleFrame44, Raw44Breakdown};
-use crate::telemetry::gateway_fleet::format_ago;
+use crate::telemetry::gateway_fleet::{GatewaySummaryView, format_ago};
+use crate::telemetry::realtime_metrics::{
+    AnalyticsStripView, CoverageStatsView, MixItemView, NodeLoadItemView, RollingRate,
+    SignalBandsBuilder, SlidingDropWindow, format_rate_ppm, pct_u8,
+};
 use crate::telemetry::ring_buffer::CircularRingBuffer;
 use crate::telemetry::types::{DropReason, GatewayKey, MacAddress, ProtocolKind};
 use ahash::RandomState;
@@ -72,6 +76,7 @@ pub struct GatewaySighting {
     pub rssi_sum: i64,
     pub pkt_count: u64,
     pub last_seen_ms: u64,
+    pub rolling_rate: RollingRate,
     ema_rssi: f32,
     acc_250_sum: i32,
     acc_250_cnt: u16,
@@ -85,6 +90,8 @@ pub struct GatewaySighting {
 
 impl GatewaySighting {
     fn new(gateway_key: GatewayKey, rssi: i8, now_ms: u64) -> Self {
+        let mut rolling_rate = RollingRate::default();
+        rolling_rate.record(now_ms);
         let mut s = Self {
             gateway_key,
             last_rssi: rssi,
@@ -93,6 +100,7 @@ impl GatewaySighting {
             rssi_sum: i64::from(rssi),
             pkt_count: 1,
             last_seen_ms: now_ms,
+            rolling_rate,
             ema_rssi: f32::from(rssi),
             acc_250_sum: 0,
             acc_250_cnt: 0,
@@ -115,6 +123,7 @@ impl GatewaySighting {
         self.rssi_sum = self.rssi_sum.saturating_add(i64::from(rssi));
         self.pkt_count = self.pkt_count.saturating_add(1);
         self.last_seen_ms = now_ms;
+        self.rolling_rate.record(now_ms);
         self.ema_rssi = 0.55 * f32::from(rssi) + 0.45 * self.ema_rssi;
         self.acc_250_sum = self.acc_250_sum.saturating_add(i32::from(rssi));
         self.acc_250_cnt = self.acc_250_cnt.saturating_add(1);
@@ -219,7 +228,8 @@ pub struct ScannerSightingView {
     pub rssi_bars: u8,
     pub rssi_tone: &'static str,
     pub avg_rssi: i32,
-    pub pkt_count: u64,
+    pub rate_ppm: u32,
+    pub rate_label: String,
     pub last_seen_ago: String,
     pub is_strongest: bool,
 }
@@ -251,7 +261,8 @@ pub struct UniqueBeaconView {
     pub rssi_bars: u8,
     pub rssi_tone: &'static str,
     pub frame_count: usize,
-    pub total_packets: u64,
+    pub rate_ppm: u32,
+    pub rate_label: String,
     pub last_seen_ago: String,
     pub card_open: bool,
     pub primary_vendor_class: &'static str,
@@ -299,7 +310,7 @@ pub struct BeaconRegistry {
     fifo_tail: Mutex<CircularRingBuffer<FifoStreamItem>>,
     dropped_tail: Mutex<CircularRingBuffer<DroppedFrameItem>>,
     latest_frames: DashMap<CompactString, MqttBleFrame44, RandomState>,
-    global_drops: AtomicDropCounters,
+    global_drops: SlidingDropWindow,
     total_received: AtomicU64,
     total_accepted: AtomicU64,
     seq_counter: AtomicU64,
@@ -318,7 +329,7 @@ impl BeaconRegistry {
             fifo_tail: Mutex::new(CircularRingBuffer::new(MAX_FIFO_TAIL)),
             dropped_tail: Mutex::new(CircularRingBuffer::new(MAX_DROPPED_TAIL)),
             latest_frames: DashMap::with_capacity_and_hasher(1024, RandomState::new()),
-            global_drops: AtomicDropCounters::default(),
+            global_drops: SlidingDropWindow::default(),
             total_received: AtomicU64::new(0),
             total_accepted: AtomicU64::new(0),
             seq_counter: AtomicU64::new(0),
@@ -359,12 +370,14 @@ impl BeaconRegistry {
         rssi: i8,
         reason: DropReason,
         detail: CompactString,
+        now_ms: u64,
     ) {
-        self.global_drops.increment(reason);
+        self.global_drops.record(reason, 1, now_ms);
         let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let item = DroppedFrameItem::new(
             seq,
-            (crate::telemetry::gateway_fleet::current_epoch_ms() / 1000) as u32,
+            format_local_ms(now_ms),
+            (now_ms / 1000) as u32,
             gateway_key.composite(),
             mac,
             rssi,
@@ -374,8 +387,8 @@ impl BeaconRegistry {
         self.dropped_tail.lock().push(item);
     }
 
-    pub fn record_drop_counter_only(&self, reason: DropReason, count: u64) {
-        self.global_drops.increment_by(reason, count);
+    pub fn record_drop_counter_only(&self, reason: DropReason, count: u64, now_ms: u64) {
+        self.global_drops.record(reason, count, now_ms);
     }
 
     pub fn delete_beacon(&self, mac: MacAddress) -> bool {
@@ -404,8 +417,127 @@ impl BeaconRegistry {
         self.total_accepted.load(Ordering::Relaxed)
     }
 
-    pub fn global_drop_snapshot(&self) -> [u64; 8] {
-        self.global_drops.snapshot()
+    pub fn monotonic_drop_snapshot(&self) -> [u64; 8] {
+        self.global_drops.monotonic_snapshot()
+    }
+
+    pub fn drop_60s_snapshot(&self, now_ms: u64) -> [u64; 8] {
+        self.global_drops.window_60s_snapshot(now_ms)
+    }
+
+    pub fn active_5s_count(&self, scope: Option<&GatewayKey>, now_ms: u64) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let last_ms = match scope {
+                    None => entry.last_seen_ms,
+                    Some(gw) => match entry.by_gateway.get(gw) {
+                        Some(s) => s.last_seen_ms,
+                        None => return false,
+                    },
+                };
+                now_ms.saturating_sub(last_ms) <= ACTIVE_SCANNER_WINDOW_MS
+            })
+            .count()
+    }
+
+    pub fn analytics_snapshot(
+        &self,
+        scope: Option<&GatewayKey>,
+        gateways: &[GatewaySummaryView],
+        now_ms: u64,
+    ) -> AnalyticsStripView {
+        let mut bands = SignalBandsBuilder::default();
+        let mut proto_counts = [0usize; 5];
+        let mut single_cnt = 0usize;
+        let mut multi_cnt = 0usize;
+        let mut active_5s = 0usize;
+
+        for entry in self.entries.iter() {
+            let v = entry.value();
+            let (rssi, seen_ms) = match scope {
+                None => (v.best_active_rssi, v.last_seen_ms),
+                Some(gw) => match v.by_gateway.get(gw) {
+                    Some(s) => (s.last_rssi, s.last_seen_ms),
+                    None => continue,
+                },
+            };
+            bands.push(rssi);
+            if now_ms.saturating_sub(seen_ms) <= ACTIVE_SCANNER_WINDOW_MS {
+                active_5s += 1;
+            }
+            let p_idx = match v.primary_protocol {
+                ProtocolKind::Ibeacon => 0,
+                ProtocolKind::EddyUid | ProtocolKind::EddyUrl | ProtocolKind::EddyTlm => 1,
+                ProtocolKind::MokoAlarm
+                | ProtocolKind::MokoSensor
+                | ProtocolKind::MokoDevice
+                | ProtocolKind::MokoAcc
+                | ProtocolKind::MokoTh
+                | ProtocolKind::MokoIbeacon => 2,
+                ProtocolKind::MinewExt | ProtocolKind::MinewInfo => 3,
+                ProtocolKind::Raw => 4,
+            };
+            proto_counts[p_idx] += 1;
+            if v.by_gateway.len() >= 2 {
+                multi_cnt += 1;
+            } else {
+                single_cnt += 1;
+            }
+        }
+
+        let bands_view = bands.finish();
+        let proto_defs = [
+            ("iBeacon", "bar-apple", proto_counts[0]),
+            ("Eddystone", "bar-eddy", proto_counts[1]),
+            ("MOKO", "bar-moko", proto_counts[2]),
+            ("Minew", "bar-minew", proto_counts[3]),
+            ("Raw BLE", "bar-raw", proto_counts[4]),
+        ];
+        let mix_items: Vec<MixItemView> = proto_defs
+            .into_iter()
+            .filter(|(_, _, c)| *c > 0)
+            .map(|(label, bar_class, count)| MixItemView {
+                label: label.to_owned(),
+                bar_class,
+                count,
+                pct: pct_u8(count, bands_view.total),
+            })
+            .collect();
+
+        let scoped_key = scope.map(GatewayKey::composite);
+        let total_pps: u64 = gateways
+            .iter()
+            .filter(|g| scoped_key.as_ref().is_none_or(|k| g.key == k.as_str()))
+            .map(|g| g.current_pps)
+            .sum();
+        let mut sorted_gws: Vec<&GatewaySummaryView> = gateways
+            .iter()
+            .filter(|g| scoped_key.as_ref().is_none_or(|k| g.key == k.as_str()))
+            .collect();
+        sorted_gws.sort_by_key(|g| std::cmp::Reverse(g.current_pps));
+        let top_nodes: Vec<NodeLoadItemView> = sorted_gws
+            .into_iter()
+            .take(3)
+            .map(|g| NodeLoadItemView {
+                name: g.display_name.clone(),
+                pps: g.current_pps,
+                pct: pct_u8(g.current_pps as usize, total_pps as usize),
+                beacons: g.active_macs,
+                status: g.status,
+            })
+            .collect();
+
+        AnalyticsStripView {
+            bands: bands_view,
+            mix_title: "Protocol Mix",
+            mix_empty: "No active protocols in current scope",
+            mix_items,
+            fleet_title: "Scanner Coverage & Load (60s)",
+            fleet_empty: "No active gateways reporting",
+            coverage: CoverageStatsView::from_counts(single_cnt, multi_cnt, active_5s),
+            top_nodes,
+        }
     }
 
     pub fn unique_count(&self, scope: Option<&GatewayKey>) -> usize {
@@ -952,22 +1084,26 @@ fn build_unique_view(
     now_ms: u64,
 ) -> UniqueBeaconView {
     let mac_str = entry.mac.to_string();
-    let (primary_gw, display_rssi, scoped_packets) = match scope {
+    let (primary_gw, display_rssi, rate_ppm) = match scope {
         Some(gw) => {
             if let Some(s) = entry.by_gateway.get(gw) {
-                (gw.composite().to_string(), s.last_rssi, s.pkt_count)
+                (
+                    gw.composite().to_string(),
+                    s.last_rssi,
+                    s.rolling_rate.rate_ppm(now_ms),
+                )
             } else {
                 (
                     entry.strongest_gateway.composite().to_string(),
                     entry.best_active_rssi,
-                    entry.total_packets,
+                    entry_rate_ppm(entry, None, now_ms),
                 )
             }
         }
         None => (
             entry.strongest_gateway.composite().to_string(),
             entry.best_active_rssi,
-            entry.total_packets,
+            entry_rate_ppm(entry, None, now_ms),
         ),
     };
 
@@ -982,19 +1118,23 @@ fn build_unique_view(
         entry
             .by_gateway
             .values()
-            .map(|s| ScannerSightingView {
-                gateway_key: s.gateway_key.composite().to_string(),
-                rssi: s.last_rssi,
-                rssi_bars: rssi_bars(s.last_rssi),
-                rssi_tone: rssi_tone(s.last_rssi),
-                avg_rssi: if s.pkt_count > 0 {
-                    (s.rssi_sum / s.pkt_count as i64) as i32
-                } else {
-                    i32::from(s.last_rssi)
-                },
-                pkt_count: s.pkt_count,
-                last_seen_ago: format_ago(now_ms.saturating_sub(s.last_seen_ms) / 1000),
-                is_strongest: s.gateway_key == entry.strongest_gateway,
+            .map(|s| {
+                let s_ppm = s.rolling_rate.rate_ppm(now_ms);
+                ScannerSightingView {
+                    gateway_key: s.gateway_key.composite().to_string(),
+                    rssi: s.last_rssi,
+                    rssi_bars: rssi_bars(s.last_rssi),
+                    rssi_tone: rssi_tone(s.last_rssi),
+                    avg_rssi: if s.pkt_count > 0 {
+                        (s.rssi_sum / s.pkt_count as i64) as i32
+                    } else {
+                        i32::from(s.last_rssi)
+                    },
+                    rate_ppm: s_ppm,
+                    rate_label: format_rate_ppm(s_ppm),
+                    last_seen_ago: format_ago(now_ms.saturating_sub(s.last_seen_ms) / 1000),
+                    is_strongest: s.gateway_key == entry.strongest_gateway,
+                }
             })
             .collect()
     } else {
@@ -1045,12 +1185,26 @@ fn build_unique_view(
         rssi_bars: rssi_bars(display_rssi),
         rssi_tone: rssi_tone(display_rssi),
         frame_count: entry.slots.len(),
-        total_packets: scoped_packets,
+        rate_ppm,
+        rate_label: format_rate_ppm(rate_ppm),
         last_seen_ago: format_ago(now_ms.saturating_sub(entry.last_seen_ms) / 1000),
         card_open,
         primary_vendor_class: entry.primary_protocol.vendor_class(),
         sightings,
         slots,
+    }
+}
+
+pub fn entry_rate_ppm(entry: &UniqueBeaconEntry, scope: Option<&GatewayKey>, now_ms: u64) -> u32 {
+    match scope {
+        Some(gw) => entry
+            .by_gateway
+            .get(gw)
+            .map(|s| s.rolling_rate.rate_ppm(now_ms))
+            .unwrap_or(0),
+        None => entry.by_gateway.values().fold(0u32, |acc, s| {
+            acc.saturating_add(s.rolling_rate.rate_ppm(now_ms))
+        }),
     }
 }
 

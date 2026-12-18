@@ -13,7 +13,7 @@
         <strong class="mono-num">{{ card.rssi }} dBm</strong>
       </span>
       <span class="uc-stat mono-num">{{ card.frame_count }} frames</span>
-      <span class="uc-stat mono-num">{{ card.total_packets|format_num }} pkts</span>
+      <span class="uc-stat mono-num">{{ card.rate_label }}</span>
       <span class="uc-ago mono-num">{{ card.last_seen_ago }}</span>
       <svg class="ico-sm uc-chev"><use href="#i-chev-down"/></svg>
     </button>
@@ -26,7 +26,7 @@
           <span class="mono-num strong-text">{{ s.gateway_key }}</span>
           <span class="mono-num rssi-{{ s.rssi_tone }}">{{ s.rssi }} dBm</span>
           <span class="mono-num dim-text">avg {{ s.avg_rssi }}</span>
-          <span class="mono-num dim-text">{{ s.pkt_count }}p</span>
+          <span class="mono-num dim-text">{{ s.rate_label }}</span>
           <span class="mono-num dim-text">{{ s.last_seen_ago }}</span>
         </div>
         {% endfor %}

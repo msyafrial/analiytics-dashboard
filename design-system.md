@@ -3,7 +3,7 @@
 ## 1. Aesthetic Direction & Principles
 - **Reference Caliber**: Linear, Datadog, Cloudflare Radar, Cisco Meraki Enterprise Operations.
 - **Continuous Stream**: Always-on telemetry surface (`0` Start/Stop buttons, `0` conversational badges).
-- **Neutral Technical Copy**: Concise, objective identifiers only (`All Gateways`, `All Readers`, `Reader`, `FIFO Stream`, `Unique Beacons`, `Unique iBeacons`, `Dropped Data`, `Gateways`, `Readers`, `Raw 44B`, `Filter`, `Reset View`, `Export CSV`, `Export Excel`, `Ping`, `Identify`, `Reboot`, `10s`, `60s`).
+- **Neutral Technical Copy**: Concise, objective identifiers only (`All Gateways`, `All Readers`, `Reader`, `Acceptance (60s)`, `Dropped (60s)`, `Active (5s)`, `Avg (60s)`, `Peak (60s)`, `Signal Bands`, `Protocol Mix`, `Major Groups`, `FIFO Stream`, `Unique Beacons`, `Unique iBeacons`, `Dropped Data`, `Gateways`, `Readers`, `Raw 44B`, `Filter`, `Reset View`, `Export CSV`, `Export Excel`, `Ping`, `Identify`, `Reboot`, `10s`, `60s`).
 - **One Accent Discipline**: Single primary sky accent (`--accent`) reserved for active states, interactive focus, and live stream indicators; uniform neutral surfaces across KPI cards.
 
 ---
@@ -61,10 +61,17 @@
 First visit defaults to **Dark Operations Mode** (`:root`); Light Mode (`html[data-theme="light"]`) activates explicitly via `localStorage.getItem('cb_theme') === 'light'` so enterprise dashboards never flash light on OS-light browsers. Toggle sets `html.theme-switching` for 1 animation frame (`transition: none !important`) to eliminate flash across dense tables and Canvas charts.
 
 ### Scrollbar Hygiene & Chart Telemetry Surfaces
-Horizontal flex telemetry strips (`.cmd-status-strip`, `.session-ribbon`, `.rssi-meta-strip`, `.scanner-strip`, `.slot-head`, `.raw-strip`, `.raw-full`, `.drop-filter-strip`, `.tab-bar`, `.uc-head`) suppress native OS scrollbar chrome (`scrollbar-width: none` + `::-webkit-scrollbar { display: none; }`) while preserving touch/wheel horizontal scroll (`overflow-x: auto; flex-wrap: nowrap; flex-shrink: 0;`). Data tables (`.table-scroll`), dropdowns, and drawers use `6px` subtle themed scrollbars (`--border-strong`).
+Horizontal flex telemetry strips (`.cmd-status-strip`, `.session-ribbon`, `.coverage-row`, `.rssi-meta-strip`, `.scanner-strip`, `.slot-head`, `.raw-strip`, `.raw-full`, `.drop-filter-strip`, `.tab-bar`, `.uc-head`) suppress native OS scrollbar chrome (`scrollbar-width: none` + `::-webkit-scrollbar { display: none; }`) while preserving touch/wheel horizontal scroll (`overflow-x: auto; flex-wrap: nowrap; flex-shrink: 0;`). Data tables (`.table-scroll`), dropdowns, and drawers use `6px` subtle themed scrollbars (`--border-strong`).
 
-Both HTML5 Canvas 2D charts use Task-Manager grids (6 vertical time columns, fixed right-aligned time slots) and Fritsch-Carlson Monotone Cubic splines with subtle area gradients:
-- **Multi-Scanner RSSI Overlay**: `-10..-100 dBm` grid (major solid `-10/-40/-70/-100`, minor dashed `-25/-55/-85`), uniform `250ms` (`10s`) / `1000ms` (`60s`) server buckets, 60 FPS sub-slot horizontal conveyor glide (`prefers-reduced-motion` pauses glide cleanly), floating hover tooltip (`.chart-tooltip`), deterministic gateway colors, and first-seen beacon ordering with 5-minute (`300s`) stale BLE eviction.
+Both HTML5 Canvas 2D charts use Task-Manager grids (6 vertical time columns, fixed right-aligned time slots), floating hover tooltips (`.chart-tooltip`), and Fritsch-Carlson Monotone Cubic splines with subtle area gradients:
+- **Throughput & Stream Velocity (60s)**: `-60s .. Now` time axis ticks, hover crosshair + `.chart-tooltip` (`Total`, `Accepted`, `Dropped`, `Active`).
+- **Multi-Scanner RSSI Overlay**: `-10..-100 dBm` grid (major solid `-10/-40/-70/-100`, minor dashed `-25/-55/-85`), uniform `250ms` (`10s`) / `1000ms` (`60s`) server buckets, 60 FPS sub-slot horizontal conveyor glide (`prefers-reduced-motion` pauses glide cleanly), floating hover tooltip (`.chart-tooltip`), deterministic gateway colors, and first-seen beacon ordering with 60s stale BLE eviction.
+
+### Real-Time Bounded Analytics Strip (`.analytics-grid` & `.analytics-card`)
+Three-column responsive bento row (`repeat(3, minmax(0, 1fr))` desktop, 2-column `<= 1200px`, 1-column `< 768px`) replacing lifetime cumulative counters with sliding 60s metrics:
+- **Signal Bands**: live active beacon RSSI distribution (`>= -60 dBm`, `-61..-72`, `-73..-84`, `<= -85 dBm`) using `.bar-good`, `.bar-accent`, `.bar-warn`, `.bar-bad`.
+- **Protocol Mix / Major Groups**: active share by decoded protocol (`/` using `.bar-apple`, `.bar-eddy`, `.bar-moko`, `.bar-minew`, `.bar-raw`) or top active iBeacon Major groups (`/reader`).
+- **Scanner / Reader Coverage & Load (60s)**: `1x` vs `2+` multi-scanner coverage ratio (`.coverage-row`) and top-3 active nodes by real-time throughput share.
 
 ---
 
@@ -91,7 +98,7 @@ Both HTML5 Canvas 2D charts use Task-Manager grids (6 vertical time columns, fix
     with `min-width: 0` on ancestors so vertical row wrapping never occurs at any desktop/tablet/mobile width.
   - `FIFO Stream` table (`.fifo-table`) enforces `table-layout: fixed; min-width: 1080px; width: 100%;` with locked column widths (`196px` Time in `YYYY-MM-DD HH:MM:SS.mmm` local millisecond precision, `132px` Gateway, `154px` MAC Address, `142px` Protocol, `88px` RSSI, `148px` PDU/Len, fluid `Decoded Summary` without `Seq` column) and `39px` uniform row height so column geometry stays completely invariant across real-time stream updates.
   - `/reader` `FIFO Stream` table (`.reader-fifo-table`) enforces `table-layout: fixed; min-width: 720px; width: 100%;` with locked column widths (`210px` Time, `160px` Reader, `120px` Major, `120px` Minor, fluid `RSSI`) and `39px` uniform row height, displaying iBeacon telemetry keyed by `(major, minor)` from `rdr/+` (`readerCode` parsed from payload bytes `24..30`) and `CRHC3048` heartbeat status.
-  - **Fixed-Height Card Contract**: `.kpi-card` locks `height: 84px`; `.chart-panel` locks `height: 328px` on tablet/desktop; `.inspector-panel` locks `height: 520px` (`480px` `< 768px`) with `.inspector-body` (`flex: 1; min-height: 0`) delegating vertical scroll to `.table-scroll` (with sticky `thead th`) or `.unique-list` while keeping `.pager-bar` pinned; `/brokers` `.brokers-table-card` (`300px`) and `/audit` `.audit-table-card` (`540px`) lock table card heights identically.
+  - **Fixed-Height Card Contract**: `.kpi-card` locks `height: 84px`; `.chart-panel` keeps `min-height: 328px` (stretching cleanly when controls wrap so `-100 dBm` bottom ticks never clip); `.inspector-panel` locks `height: 520px` (`480px` `< 768px`) with `.inspector-body` (`flex: 1; min-height: 0`) delegating vertical scroll to `.table-scroll` (with sticky `thead th`) or `.unique-list` while keeping `.pager-bar` pinned; `/brokers` `.brokers-table-card` (`300px`) and `/audit` `.audit-table-card` (`540px`) lock table card heights identically; `.gateways-table` uses compact `8px` horizontal cell padding and `4px` action gap so all controls fit cleanly at `1440px`.
 - **UI Cleanliness & Zero-Comment Invariant**:
   - All `resources/views/**/*.html`, `resources/css/**/*.css`, `resources/ts/**/*.ts`, and `public/build/*` contain zero comments (`<!-- -->`, `{# #}`, `/* */`, line `//`).
   - Zero `Start Test` / `Stop Test` buttons anywhere in UI; continuous always-on streaming.

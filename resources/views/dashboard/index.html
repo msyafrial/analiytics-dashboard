@@ -52,6 +52,7 @@
       </div>
       <div class="canvas-wrap">
         <canvas id="perfChartCanvas" class="telemetry-canvas" height="220"></canvas>
+        <div class="chart-tooltip" id="perfChartTooltip" hidden></div>
       </div>
     </article>
 
@@ -81,6 +82,8 @@
       </div>
     </article>
   </section>
+
+  <section id="analyticsStrip" class="analytics-section">{{ analytics_strip|safe }}</section>
 
   <section class="panel-card inspector-panel">
     <div class="inspector-toolbar">

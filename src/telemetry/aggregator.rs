@@ -1,4 +1,5 @@
 use crate::telemetry::gateway_fleet::{GatewayFleet, current_epoch_ms};
+use crate::telemetry::realtime_metrics::Window60sStats;
 use crate::telemetry::registry::BeaconRegistry;
 use crate::telemetry::ring_buffer::CircularRingBuffer;
 use crate::telemetry::types::GatewayKey;
@@ -26,10 +27,13 @@ pub struct KpiSnapshot {
     pub active_gateways: usize,
     pub total_gateways: usize,
     pub unique_beacons: usize,
-    pub accepted_frames: u64,
+    pub active_5s: usize,
+    pub acceptance_rate: String,
+    pub acceptance_tone: &'static str,
     pub throughput_pps: u64,
-    pub dropped_frames: u64,
-    pub peak_pps: u64,
+    pub avg_pps_60s: u64,
+    pub dropped_60s: u64,
+    pub peak_pps_60s: u64,
     pub avg_rssi: String,
     pub broker_uptime: String,
 }
@@ -92,6 +96,14 @@ impl RateTracker {
 
     pub fn history(&self) -> Vec<PerfPoint> {
         self.history_60s.iter_oldest_first().cloned().collect()
+    }
+
+    pub fn window_60s_stats(&self) -> Window60sStats {
+        Window60sStats::from_tuples(
+            self.history_60s
+                .iter_oldest_first()
+                .map(|p| (p.total_pps, p.accepted_pps, p.dropped_pps)),
+        )
     }
 }
 
@@ -159,7 +171,7 @@ impl TelemetryAggregator {
     pub fn tick_1hz(&self, fleet: &GatewayFleet, registry: &BeaconRegistry, now_ms: u64) {
         let total = registry.total_received();
         let accepted = registry.total_accepted();
-        let dropped: u64 = registry.global_drop_snapshot().iter().sum();
+        let dropped: u64 = registry.monotonic_drop_snapshot().iter().sum();
         let unique = registry.unique_count(None) as u64;
 
         self.fleet_tracker
@@ -170,6 +182,7 @@ impl TelemetryAggregator {
             let unique_gw = registry.unique_count(Some(&gw_key)) as u64;
             let summaries = fleet.get_summary(&gw_key, now_ms);
             if let Some(s) = summaries {
+                let gw_dropped = fleet.monotonic_drop_total(&gw_key);
                 let tracker = self
                     .gateway_trackers
                     .entry(gw_key.clone())
@@ -178,11 +191,12 @@ impl TelemetryAggregator {
                 guard.step(
                     s.total_packets,
                     s.accepted_packets,
-                    s.dropped_packets,
+                    gw_dropped,
                     unique_gw,
                     now_ms,
                 );
-                fleet.update_rate_snapshot(&gw_key, guard.last_pps, unique_gw);
+                let win = guard.window_60s_stats();
+                fleet.update_rate_snapshot(&gw_key, guard.last_pps, unique_gw, win);
             }
         }
     }
@@ -198,45 +212,49 @@ impl TelemetryAggregator {
             .avg_rssi(scope)
             .map(|r| format!("{r} dBm"))
             .unwrap_or_else(|| String::from("--"));
+        let active_5s = registry.active_5s_count(scope, now_ms);
 
         match scope {
             None => {
                 let guard = self.fleet_tracker.lock();
-                let dropped: u64 = registry.global_drop_snapshot().iter().sum();
+                let win = guard.window_60s_stats();
+                let dropped_60s: u64 = registry.drop_60s_snapshot(now_ms).iter().sum();
                 KpiSnapshot {
                     active_gateways: fleet.count_online(),
                     total_gateways: fleet.count_total(),
                     unique_beacons: registry.unique_count(None),
-                    accepted_frames: registry.total_accepted(),
+                    active_5s,
+                    acceptance_rate: win.acceptance_label(),
+                    acceptance_tone: win.acceptance_tone(),
                     throughput_pps: guard.last_pps,
-                    dropped_frames: dropped,
-                    peak_pps: guard.peak_pps,
+                    avg_pps_60s: win.avg_pps_60s,
+                    dropped_60s,
+                    peak_pps_60s: win.peak_pps_60s,
                     avg_rssi,
                     broker_uptime: self.uptime_string(now_ms),
                 }
             }
             Some(gw_key) => {
                 let summary = fleet.get_summary(gw_key, now_ms);
-                let (accepted, dropped, cur_pps, peak_pps) = summary
-                    .as_ref()
-                    .map(|s| {
-                        (
-                            s.accepted_packets,
-                            s.dropped_packets,
-                            s.current_pps,
-                            s.peak_pps,
-                        )
-                    })
-                    .unwrap_or((0, 0, 0, 0));
+                let win = self
+                    .gateway_trackers
+                    .get(gw_key)
+                    .map(|t| t.lock().window_60s_stats())
+                    .unwrap_or_default();
+                let dropped_60s: u64 = fleet.drop_snapshot(Some(gw_key), now_ms).iter().sum();
+                let cur_pps = summary.as_ref().map_or(0, |s| s.current_pps);
                 let is_online = summary.as_ref().is_some_and(|s| s.status == "online");
                 KpiSnapshot {
                     active_gateways: usize::from(is_online),
                     total_gateways: 1,
                     unique_beacons: registry.unique_count(Some(gw_key)),
-                    accepted_frames: accepted,
+                    active_5s,
+                    acceptance_rate: win.acceptance_label(),
+                    acceptance_tone: win.acceptance_tone(),
                     throughput_pps: cur_pps,
-                    dropped_frames: dropped,
-                    peak_pps,
+                    avg_pps_60s: win.avg_pps_60s,
+                    dropped_60s,
+                    peak_pps_60s: win.peak_pps_60s,
                     avg_rssi,
                     broker_uptime: self.uptime_string(now_ms),
                 }

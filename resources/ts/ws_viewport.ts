@@ -111,6 +111,7 @@ export class TelemetrySocketClient {
     const targets: Record<string, string> = {
       command_bar_status: 'commandBarStatus',
       kpi_grid: 'kpiGrid',
+      analytics_strip: 'analyticsStrip',
       inspector_body: 'inspectorBody',
       mac_options: 'macOptions',
     };

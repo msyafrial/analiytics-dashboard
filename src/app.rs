@@ -141,6 +141,7 @@ pub fn configure_app(
     let hsts_max_age = cfg.hsts_max_age;
     let force_https = cfg.force_https;
     let app_url = cfg.app_url.clone();
+    let trusted_proxies = cfg.trusted_proxies.clone();
 
     let envs = vec![
         ("SERVER_HOST", cfg.app_host.clone()),
@@ -168,6 +169,9 @@ pub fn configure_app(
             auth.discover("app");
         })
         .with_middleware(move |middleware, _| {
+            if let Err(err) = middleware.try_trust_proxies(&trusted_proxies) {
+                tracing::warn!(error = %err, "invalid TRUSTED_PROXIES entry; proxy headers untrusted");
+            }
             middleware.web(move |web| {
                 web.prepend(HttpsRedirectMiddleware {
                     enabled: force_https,

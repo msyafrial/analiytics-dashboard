@@ -180,7 +180,11 @@ pub struct SsrPartialEngine {
 impl SsrPartialEngine {
     pub fn new(views_dir: impl AsRef<Path>) -> Self {
         let mut env = Environment::new();
-        let embedded_partials: [(&str, &str); 9] = [
+        let embedded_partials: [(&str, &str); 10] = [
+            (
+                "partials/analytics_strip.html",
+                include_str!("../../resources/views/partials/analytics_strip.html"),
+            ),
             (
                 "partials/command_bar_status.html",
                 include_str!("../../resources/views/partials/command_bar_status.html"),
@@ -306,6 +310,20 @@ impl SsrPartialEngine {
         );
         self.insert_if_changed("kpi_grid", kpi_html, prev_hashes, &mut fragments);
 
+        let analytics = registry.analytics_snapshot(scope_ref, &gateways, now_ms);
+        let analytics_html = self.render_tpl(
+            "partials/analytics_strip.html",
+            minijinja::context! {
+                analytics => &analytics,
+            },
+        );
+        self.insert_if_changed(
+            "analytics_strip",
+            analytics_html,
+            prev_hashes,
+            &mut fragments,
+        );
+
         let inspector_html =
             self.render_inspector(sub, fleet, registry, &gateways, &active_scope, now_ms);
         self.insert_if_changed(
@@ -413,8 +431,8 @@ impl SsrPartialEngine {
             }
             InspectorTab::Dropped => {
                 let counts = match scope_ref {
-                    Some(_) => fleet.drop_snapshot(scope_ref),
-                    None => registry.global_drop_snapshot(),
+                    Some(_) => fleet.drop_snapshot(scope_ref, now_ms),
+                    None => registry.drop_60s_snapshot(now_ms),
                 };
                 let categories: Vec<DropCategoryCell> = DropReason::ALL
                     .iter()

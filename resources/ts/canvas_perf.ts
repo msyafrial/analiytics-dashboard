@@ -67,14 +67,17 @@ export function traceMonotoneSpline(ctx: CanvasRenderingContext2D, pts: SplinePo
 
 export class PerfChartCanvas {
   private readonly canvas: HTMLCanvasElement;
+  private readonly tooltip: HTMLElement | null;
   private points: PerfPoint[] = [];
   private scheduled = false;
+  private hoverIdx = -1;
 
-  constructor(canvas: HTMLCanvasElement, initial: PerfPoint[]) {
+  constructor(canvas: HTMLCanvasElement, initial: PerfPoint[], tooltip: HTMLElement | null = null) {
     this.canvas = canvas;
+    this.tooltip = tooltip;
     this.points = initial;
+    this.bindEvents();
     this.requestDraw();
-    window.addEventListener('resize', () => this.requestDraw());
   }
 
   update(points: PerfPoint[]): void {
@@ -88,6 +91,16 @@ export class PerfChartCanvas {
     window.requestAnimationFrame(() => {
       this.scheduled = false;
       this.draw();
+    });
+  }
+
+  private bindEvents(): void {
+    window.addEventListener('resize', () => this.requestDraw());
+    this.canvas.addEventListener('mousemove', (ev) => this.handleHover(ev.clientX));
+    this.canvas.addEventListener('mouseleave', () => {
+      this.hoverIdx = -1;
+      if (this.tooltip) this.tooltip.hidden = true;
+      this.requestDraw();
     });
   }
 
@@ -106,11 +119,14 @@ export class PerfChartCanvas {
     ctx.clearRect(0, 0, width, height);
 
     const style = getComputedStyle(document.documentElement);
+    const isLight = document.documentElement.dataset.theme === 'light';
     const muted = style.getPropertyValue('--text-muted').trim() || '#64748B';
     const border = style.getPropertyValue('--border-hairline').trim() || 'rgba(148,163,184,0.16)';
     const accent = style.getPropertyValue('--accent').trim() || '#0EA5E9';
     const good = style.getPropertyValue('--good').trim() || '#10B981';
     const bad = style.getPropertyValue('--bad').trim() || '#F43F5E';
+    const crosshairCol = isLight ? 'rgba(15, 23, 42, 0.32)' : 'rgba(255, 255, 255, 0.36)';
+    const dotStroke = isLight ? '#ffffff' : '#0f172a';
 
     const padL = 44;
     const padR = 14;
@@ -150,6 +166,11 @@ export class PerfChartCanvas {
       ctx.moveTo(x, padT);
       ctx.lineTo(x, padT + ch);
       ctx.stroke();
+      if (i % 2 === 0) {
+        const label = i === 6 ? 'Now' : `-${(6 - i) * 10}s`;
+        ctx.textAlign = i === 0 ? 'left' : i === 6 ? 'right' : 'center';
+        ctx.fillText(label, x, padT + ch + 14);
+      }
     }
 
     if (this.points.length < 2) {
@@ -161,6 +182,89 @@ export class PerfChartCanvas {
     this.drawLine(ctx, padL, padT, cw, ch, maxVal, accent, 'rgba(14, 165, 233, 0.14)', (p) => p.total_pps);
     this.drawLine(ctx, padL, padT, cw, ch, maxVal, good, 'rgba(16, 185, 129, 0.10)', (p) => p.accepted_pps);
     this.drawLine(ctx, padL, padT, cw, ch, maxVal, bad, 'rgba(244, 63, 94, 0.10)', (p) => p.dropped_pps);
+
+    const totalPoints = 60;
+    const n = Math.min(this.points.length, totalPoints);
+    if (this.hoverIdx >= 0 && this.hoverIdx < n) {
+      const stepX = cw / (totalPoints - 1);
+      const startIdx = totalPoints - n;
+      const hx = padL + (startIdx + this.hoverIdx) * stepX;
+      const pt = this.points[this.points.length - n + this.hoverIdx];
+
+      ctx.beginPath();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = crosshairCol;
+      ctx.lineWidth = 1;
+      ctx.moveTo(hx, padT);
+      ctx.lineTo(hx, padT + ch);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const [val, color] of [
+        [pt.total_pps, accent],
+        [pt.accepted_pps, good],
+        [pt.dropped_pps, bad],
+      ] as Array<[number, string]>) {
+        const hy = padT + ch - (Math.min(val, maxVal) / maxVal) * ch;
+        ctx.beginPath();
+        ctx.arc(hx, hy, 4, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = dotStroke;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+    }
+  }
+
+  private handleHover(clientX: number): void {
+    const totalPoints = 60;
+    const n = Math.min(this.points.length, totalPoints);
+    if (n < 2) return;
+
+    const rect = this.canvas.getBoundingClientRect();
+    const padL = 44;
+    const padR = 14;
+    const cw = rect.width - padL - padR;
+    const mouseX = clientX - rect.left;
+    if (cw <= 0 || mouseX < padL || mouseX > padL + cw) {
+      this.hoverIdx = -1;
+      if (this.tooltip) this.tooltip.hidden = true;
+      this.requestDraw();
+      return;
+    }
+
+    const stepX = cw / (totalPoints - 1);
+    const startIdx = totalPoints - n;
+    const slotFromLeft = Math.round((mouseX - padL) / stepX);
+    const idx = slotFromLeft - startIdx;
+    if (idx < 0 || idx >= n) {
+      this.hoverIdx = -1;
+      if (this.tooltip) this.tooltip.hidden = true;
+      this.requestDraw();
+      return;
+    }
+
+    this.hoverIdx = idx;
+    this.requestDraw();
+
+    if (this.tooltip) {
+      const slice = this.points.slice(this.points.length - n);
+      const pt = slice[idx];
+      const age = n - 1 - idx;
+      const agoLabel = age === 0 ? 'Now' : `${age}s ago`;
+      const accPct = pt.total_pps > 0 ? `${((pt.accepted_pps * 100) / pt.total_pps).toFixed(1)}%` : '--';
+      this.tooltip.innerHTML = [
+        `<div class="chart-tooltip-head">${agoLabel}</div>`,
+        `<div class="chart-tooltip-row"><span style="color:#0EA5E9">Total</span><strong class="mono-num">${pt.total_pps} pps</strong></div>`,
+        `<div class="chart-tooltip-row"><span style="color:#10B981">Accepted</span><strong class="mono-num">${pt.accepted_pps} pps (${accPct})</strong></div>`,
+        `<div class="chart-tooltip-row"><span style="color:#F43F5E">Dropped</span><strong class="mono-num">${pt.dropped_pps} pps</strong></div>`,
+        `<div class="chart-tooltip-row"><span>Active</span><strong class="mono-num">${pt.unique_macs}</strong></div>`,
+      ].join('');
+      const posX = mouseX + 14 + 185 > rect.width ? Math.max(8, mouseX - 194) : mouseX + 14;
+      this.tooltip.style.left = `${Math.round(posX)}px`;
+      this.tooltip.hidden = false;
+    }
   }
 
   private drawLine(

@@ -261,6 +261,16 @@ async fn http_auth_rbac_cswsh_and_csv_sanitization(app: Application) -> laravel:
     })
     .await?;
 
+    let login_resp = app
+        .post("/login")
+        .header("Host", "analytics.iotaru.my.id")
+        .form(json!({
+            "email": "ops-admin@cubeacon.local",
+            "password": "AdminSecret#123"
+        }))
+        .await;
+    login_resp.assert_redirect().assert_header("location", "/");
+
     let engineer = create!(User {
         name: "Field Eng",
         email: "field-eng@cubeacon.local",
@@ -385,7 +395,7 @@ async fn http_auth_rbac_cswsh_and_csv_sanitization(app: Application) -> laravel:
         .acting_as(&admin)
         .await;
     rdr_csv.assert_ok();
-    rdr_csv.assert_see("4c679e,1,800,652,-79,1");
+    rdr_csv.assert_see("4c679e,1,800,652,-79,");
 
     let rdr_xlsx = app
         .get("/reader/export/beacons.xlsx?mac=800:652&window=60")

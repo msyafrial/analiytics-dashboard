@@ -219,7 +219,10 @@ impl AppConfig {
             server_tls_cert_path,
             server_tls_key_path,
             force_https: parse_bool("FORCE_HTTPS", false)?,
-            trusted_proxies: parse_csv_strings("TRUSTED_PROXIES", "127.0.0.1"),
+            trusted_proxies: parse_csv_strings(
+                "TRUSTED_PROXIES",
+                "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+            ),
             hsts_max_age: parse_num("HSTS_MAX_AGE", 31_536_000)?,
             session_cookie_name: env_or("SESSION_COOKIE_NAME", "cubeacon_session"),
             session_ttl_minutes: parse_num("SESSION_TTL_MINUTES", 480)?,

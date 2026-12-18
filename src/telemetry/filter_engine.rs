@@ -117,6 +117,7 @@ impl AtomicDropCounters {
 #[derive(Clone, Debug, Serialize)]
 pub struct DroppedFrameItem {
     pub seq: u64,
+    pub time_label: String,
     pub timestamp_sec: u32,
     pub gateway_key: CompactString,
     pub mac: String,
@@ -127,8 +128,10 @@ pub struct DroppedFrameItem {
 }
 
 impl DroppedFrameItem {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         seq: u64,
+        time_label: String,
         timestamp_sec: u32,
         gateway_key: CompactString,
         mac: MacAddress,
@@ -138,6 +141,7 @@ impl DroppedFrameItem {
     ) -> Self {
         Self {
             seq,
+            time_label,
             timestamp_sec,
             gateway_key,
             mac: mac.to_string(),

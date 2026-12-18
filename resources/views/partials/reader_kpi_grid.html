@@ -8,8 +8,8 @@
     <strong class="kpi-val mono-num">{{ kpi.unique_beacons|format_num }}</strong>
   </article>
   <article class="kpi-card">
-    <span class="kpi-label">Accepted Frames</span>
-    <strong class="kpi-val mono-num tone-good">{{ kpi.accepted_frames|format_num }}</strong>
+    <span class="kpi-label">Acceptance (60s)</span>
+    <strong class="kpi-val mono-num {{ kpi.acceptance_tone }}">{{ kpi.acceptance_rate }}</strong>
   </article>
   <article class="kpi-card">
     <span class="kpi-label">Throughput</span>
@@ -20,16 +20,17 @@
     <strong class="kpi-val mono-num">{{ kpi.avg_rssi }}</strong>
   </article>
   <article class="kpi-card">
-    <span class="kpi-label">Dropped Frames</span>
-    <strong class="kpi-val mono-num {% if kpi.dropped_frames > 0 %}tone-bad{% endif %}">{{ kpi.dropped_frames|format_num }}</strong>
+    <span class="kpi-label">Dropped (60s)</span>
+    <strong class="kpi-val mono-num {% if kpi.dropped_60s > 0 %}tone-bad{% endif %}">{{ kpi.dropped_60s|format_num }}</strong>
   </article>
 </div>
 
 <div class="session-ribbon">
   <span class="ribbon-item"><span class="ribbon-k">Stream</span><strong class="ribbon-v {% if broker_connected %}tone-good{% else %}tone-warn{% endif %}">{% if broker_connected %}Live{% else %}Reconnecting{% endif %}</strong></span>
   <span class="ribbon-item"><span class="ribbon-k">Scope</span><strong class="ribbon-v mono-num">{{ active_scope }}</strong></span>
-  <span class="ribbon-item"><span class="ribbon-k">Broker</span><strong class="ribbon-v mono-num">{{ broker_label }}</strong></span>
-  <span class="ribbon-item"><span class="ribbon-k">Peak Rate</span><strong class="ribbon-v mono-num">{{ kpi.peak_pps|format_num }} pps</strong></span>
+  <span class="ribbon-item"><span class="ribbon-k">Active (5s)</span><strong class="ribbon-v mono-num">{{ kpi.active_5s|format_num }}</strong></span>
+  <span class="ribbon-item"><span class="ribbon-k">Avg (60s)</span><strong class="ribbon-v mono-num">{{ kpi.avg_pps_60s|format_num }} pps</strong></span>
+  <span class="ribbon-item"><span class="ribbon-k">Peak (60s)</span><strong class="ribbon-v mono-num">{{ kpi.peak_pps_60s|format_num }} pps</strong></span>
   <span class="ribbon-item"><span class="ribbon-k">Uptime</span><strong class="ribbon-v mono-num">{{ kpi.broker_uptime }}</strong></span>
 </div>
 

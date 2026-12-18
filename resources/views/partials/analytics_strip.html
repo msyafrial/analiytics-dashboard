@@ -1,0 +1,75 @@
+<div class="analytics-grid">
+  <article class="panel-card analytics-card">
+    <div class="analytics-head">
+      <h2 class="panel-title">Signal Bands</h2>
+      <span class="mono-num dim-text xs-text">{{ analytics.bands.total|format_num }}</span>
+    </div>
+    <div class="bands-list">
+      <div class="band-row">
+        <span class="band-lbl mono-num">&ge; -60 dBm</span>
+        <div class="band-track"><i class="band-fill bar-good" style="width:{{ analytics.bands.near_pct }}%"></i></div>
+        <span class="band-val mono-num">{{ analytics.bands.near_count|format_num }} ({{ analytics.bands.near_pct }}%)</span>
+      </div>
+      <div class="band-row">
+        <span class="band-lbl mono-num">-61..-72</span>
+        <div class="band-track"><i class="band-fill bar-accent" style="width:{{ analytics.bands.good_pct }}%"></i></div>
+        <span class="band-val mono-num">{{ analytics.bands.good_count|format_num }} ({{ analytics.bands.good_pct }}%)</span>
+      </div>
+      <div class="band-row">
+        <span class="band-lbl mono-num">-73..-84</span>
+        <div class="band-track"><i class="band-fill bar-warn" style="width:{{ analytics.bands.fair_pct }}%"></i></div>
+        <span class="band-val mono-num">{{ analytics.bands.fair_count|format_num }} ({{ analytics.bands.fair_pct }}%)</span>
+      </div>
+      <div class="band-row">
+        <span class="band-lbl mono-num">&le; -85 dBm</span>
+        <div class="band-track"><i class="band-fill bar-bad" style="width:{{ analytics.bands.weak_pct }}%"></i></div>
+        <span class="band-val mono-num">{{ analytics.bands.weak_count|format_num }} ({{ analytics.bands.weak_pct }}%)</span>
+      </div>
+    </div>
+  </article>
+
+  <article class="panel-card analytics-card">
+    <div class="analytics-head">
+      <h2 class="panel-title">{{ analytics.mix_title }}</h2>
+      <span class="mono-num dim-text xs-text">{{ analytics.bands.total|format_num }}</span>
+    </div>
+    {% if analytics.mix_items|length > 0 %}
+    <div class="bands-list">
+      {% for item in analytics.mix_items %}
+      <div class="band-row">
+        <span class="band-lbl mono-num" title="{{ item.label }}">{{ item.label }}</span>
+        <div class="band-track"><i class="band-fill {{ item.bar_class }}" style="width:{{ item.pct }}%"></i></div>
+        <span class="band-val mono-num">{{ item.count|format_num }} ({{ item.pct }}%)</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="analytics-empty mono-num">{{ analytics.mix_empty }}</div>
+    {% endif %}
+  </article>
+
+  <article class="panel-card analytics-card">
+    <div class="analytics-head">
+      <h2 class="panel-title">{{ analytics.fleet_title }}</h2>
+      <span class="mono-num dim-text xs-text">{{ analytics.coverage.active_5s|format_num }} / 5s</span>
+    </div>
+    <div class="coverage-row">
+      <span class="cov-item mono-num"><i class="lg-dot lg-total"></i>1x {{ analytics.coverage.single_count|format_num }} ({{ analytics.coverage.single_pct }}%)</span>
+      <span class="cov-item mono-num"><i class="lg-dot lg-acc"></i>2+ {{ analytics.coverage.multi_count|format_num }} ({{ analytics.coverage.multi_pct }}%)</span>
+    </div>
+    {% if analytics.top_nodes|length > 0 %}
+    <div class="bands-list">
+      {% for node in analytics.top_nodes %}
+      <div class="band-row">
+        <span class="band-lbl mono-num" title="{{ node.name }}">{{ node.name }}</span>
+        <div class="band-track"><i class="band-fill bar-accent" style="width:{{ node.pct }}%"></i></div>
+        <span class="band-val mono-num">{{ node.pps|format_num }} pps ({{ node.pct }}%)</span>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="analytics-empty mono-num">{{ analytics.fleet_empty }}</div>
+    {% endif %}
+  </article>
+</div>
+

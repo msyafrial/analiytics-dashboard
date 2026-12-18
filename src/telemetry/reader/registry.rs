@@ -1,6 +1,10 @@
-use crate::telemetry::filter_engine::AtomicDropCounters;
 use crate::telemetry::gateway_fleet::format_ago;
+use crate::telemetry::reader::fleet::ReaderSummaryView;
 use crate::telemetry::reader::parser::ReaderBeaconFrame;
+use crate::telemetry::realtime_metrics::{
+    AnalyticsStripView, CoverageStatsView, MixItemView, NodeLoadItemView, RollingRate,
+    SignalBandsBuilder, SlidingDropWindow, format_rate_ppm, pct_u8,
+};
 use crate::telemetry::registry::{
     CompactRssi, RssiBucketPoint, RssiChartSeriesPayload, ScannerRssiCurve, expand_rssi_ring,
     format_local_ms, rssi_bars, rssi_tone, sample_window_slot,
@@ -88,6 +92,7 @@ pub struct ReaderSighting {
     pub rssi_sum: i64,
     pub pkt_count: u64,
     pub last_seen_ms: u64,
+    pub rolling_rate: RollingRate,
     ema_rssi: f32,
     acc_250_sum: i32,
     acc_250_cnt: u16,
@@ -101,6 +106,8 @@ pub struct ReaderSighting {
 
 impl ReaderSighting {
     fn new(reader_code: CompactString, rssi: i8, now_ms: u64) -> Self {
+        let mut rolling_rate = RollingRate::default();
+        rolling_rate.record(now_ms);
         let mut s = Self {
             reader_code,
             last_rssi: rssi,
@@ -109,6 +116,7 @@ impl ReaderSighting {
             rssi_sum: i64::from(rssi),
             pkt_count: 1,
             last_seen_ms: now_ms,
+            rolling_rate,
             ema_rssi: f32::from(rssi),
             acc_250_sum: 0,
             acc_250_cnt: 0,
@@ -131,6 +139,7 @@ impl ReaderSighting {
         self.rssi_sum = self.rssi_sum.saturating_add(i64::from(rssi));
         self.pkt_count = self.pkt_count.saturating_add(1);
         self.last_seen_ms = now_ms;
+        self.rolling_rate.record(now_ms);
         self.ema_rssi = 0.55 * f32::from(rssi) + 0.45 * self.ema_rssi;
         self.acc_250_sum = self.acc_250_sum.saturating_add(i32::from(rssi));
         self.acc_250_cnt = self.acc_250_cnt.saturating_add(1);
@@ -196,7 +205,8 @@ pub struct ReaderSightingView {
     pub avg_rssi: i32,
     pub min_rssi: i8,
     pub max_rssi: i8,
-    pub pkt_count: u64,
+    pub rate_ppm: u32,
+    pub rate_label: String,
     pub last_seen_ago: String,
     pub is_strongest: bool,
 }
@@ -214,7 +224,8 @@ pub struct ReaderUniqueView {
     pub min_rssi: i8,
     pub max_rssi: i8,
     pub avg_rssi: i32,
-    pub total_packets: u64,
+    pub rate_ppm: u32,
+    pub rate_label: String,
     pub last_seen_ago: String,
     pub card_open: bool,
     pub sightings: Vec<ReaderSightingView>,
@@ -274,7 +285,7 @@ pub struct ReaderBeaconRegistry {
     entries: DashMap<ReaderBeaconKey, ReaderUniqueEntry, RandomState>,
     fifo_tail: Mutex<CircularRingBuffer<ReaderFifoItem>>,
     dropped_tail: Mutex<CircularRingBuffer<ReaderDroppedItem>>,
-    global_drops: AtomicDropCounters,
+    global_drops: SlidingDropWindow,
     total_received: AtomicU64,
     total_accepted: AtomicU64,
     seq_counter: AtomicU64,
@@ -288,7 +299,7 @@ impl ReaderBeaconRegistry {
             entries: DashMap::with_capacity_and_hasher(128, RandomState::new()),
             fifo_tail: Mutex::new(CircularRingBuffer::new(MAX_FIFO_TAIL)),
             dropped_tail: Mutex::new(CircularRingBuffer::new(MAX_DROPPED_TAIL)),
-            global_drops: AtomicDropCounters::default(),
+            global_drops: SlidingDropWindow::default(),
             total_received: AtomicU64::new(0),
             total_accepted: AtomicU64::new(0),
             seq_counter: AtomicU64::new(0),
@@ -301,12 +312,12 @@ impl ReaderBeaconRegistry {
         self.total_received.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_drop_counter_only(&self, reason: DropReason) {
-        self.global_drops.increment(reason);
+    pub fn record_drop_counter_only(&self, reason: DropReason, now_ms: u64) {
+        self.global_drops.record(reason, 1, now_ms);
     }
 
     pub fn record_dropped(&self, rec: ReaderDropRecord<'_>) {
-        self.global_drops.increment(rec.reason);
+        self.global_drops.record(rec.reason, 1, rec.now_ms);
         let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let major_minor = match (rec.major, rec.minor) {
             (Some(maj), Some(min)) => format!("{maj}:{min}"),
@@ -425,8 +436,121 @@ impl ReaderBeaconRegistry {
         self.total_accepted.load(Ordering::Relaxed)
     }
 
-    pub fn global_drop_snapshot(&self) -> [u64; 8] {
-        self.global_drops.snapshot()
+    pub fn monotonic_drop_snapshot(&self) -> [u64; 8] {
+        self.global_drops.monotonic_snapshot()
+    }
+
+    pub fn drop_60s_snapshot(&self, now_ms: u64) -> [u64; 8] {
+        self.global_drops.window_60s_snapshot(now_ms)
+    }
+
+    pub fn active_5s_count(&self, scope: Option<&str>, now_ms: u64) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let last_ms = match scope {
+                    None => entry.last_seen_ms,
+                    Some(code) => match entry.by_reader.get(code) {
+                        Some(s) => s.last_seen_ms,
+                        None => return false,
+                    },
+                };
+                now_ms.saturating_sub(last_ms) <= ACTIVE_READER_WINDOW_MS
+            })
+            .count()
+    }
+
+    pub fn analytics_snapshot(
+        &self,
+        scope: Option<&str>,
+        readers: &[ReaderSummaryView],
+        now_ms: u64,
+    ) -> AnalyticsStripView {
+        let mut bands = SignalBandsBuilder::default();
+        let mut major_counts: HashMap<u16, usize> = HashMap::new();
+        let mut single_cnt = 0usize;
+        let mut multi_cnt = 0usize;
+        let mut active_5s = 0usize;
+
+        for entry in self.entries.iter() {
+            let v = entry.value();
+            let (rssi, seen_ms) = match scope {
+                None => (v.best_active_rssi, v.last_seen_ms),
+                Some(code) => match v.by_reader.get(code) {
+                    Some(s) => (s.last_rssi, s.last_seen_ms),
+                    None => continue,
+                },
+            };
+            bands.push(rssi);
+            if now_ms.saturating_sub(seen_ms) <= ACTIVE_READER_WINDOW_MS {
+                active_5s += 1;
+            }
+            *major_counts.entry(v.key.major).or_insert(0) += 1;
+            if v.by_reader.len() >= 2 {
+                multi_cnt += 1;
+            } else {
+                single_cnt += 1;
+            }
+        }
+
+        let bands_view = bands.finish();
+        let mut ranked_majors: Vec<(u16, usize)> = major_counts.into_iter().collect();
+        ranked_majors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut mix_items: Vec<MixItemView> = Vec::with_capacity(5);
+        let palette = ["bar-apple", "bar-eddy", "bar-moko", "bar-minew"];
+        let mut shown_total = 0usize;
+        for (idx, (maj, count)) in ranked_majors.iter().take(4).enumerate() {
+            shown_total += *count;
+            mix_items.push(MixItemView {
+                label: format!("Major {maj}"),
+                bar_class: palette[idx],
+                count: *count,
+                pct: pct_u8(*count, bands_view.total),
+            });
+        }
+        let other = bands_view.total.saturating_sub(shown_total);
+        if other > 0 {
+            mix_items.push(MixItemView {
+                label: String::from("Other"),
+                bar_class: "bar-raw",
+                count: other,
+                pct: pct_u8(other, bands_view.total),
+            });
+        }
+
+        let total_pps: u64 = readers
+            .iter()
+            .filter(|r| scope.is_none_or(|c| r.reader_code == c))
+            .map(|r| r.current_pps)
+            .sum();
+        let mut sorted_readers: Vec<&ReaderSummaryView> = readers
+            .iter()
+            .filter(|r| scope.is_none_or(|c| r.reader_code == c))
+            .collect();
+        sorted_readers.sort_by_key(|r| std::cmp::Reverse(r.current_pps));
+        let top_nodes: Vec<NodeLoadItemView> = sorted_readers
+            .into_iter()
+            .take(3)
+            .map(|r| NodeLoadItemView {
+                name: r.reader_code.clone(),
+                pps: r.current_pps,
+                pct: pct_u8(r.current_pps as usize, total_pps as usize),
+                beacons: r.active_beacons,
+                status: r.status,
+            })
+            .collect();
+
+        AnalyticsStripView {
+            bands: bands_view,
+            mix_title: "Major Groups",
+            mix_empty: "No active Major groups in current scope",
+            mix_items,
+            fleet_title: "Reader Coverage & Load (60s)",
+            fleet_empty: "No active readers reporting",
+            coverage: CoverageStatsView::from_counts(single_cnt, multi_cnt, active_5s),
+            top_nodes,
+        }
     }
 
     pub fn unique_count(&self, scope: Option<&str>) -> usize {
@@ -547,15 +671,15 @@ impl ReaderBeaconRegistry {
         &self,
         scope: Option<&str>,
         query: &str,
-    ) -> Vec<(String, String, u64)> {
+    ) -> Vec<(String, String, i8)> {
         let q = query.trim().to_ascii_lowercase();
-        let mut items: Vec<(u64, String, String, u64)> = self
+        let mut items: Vec<(u64, String, String, i8)> = self
             .entries
             .iter()
             .filter_map(|e| {
-                let pkts = match scope {
-                    Some(code) => e.by_reader.get(code).map(|s| s.pkt_count)?,
-                    None => e.total_packets,
+                let rssi = match scope {
+                    Some(code) => e.by_reader.get(code).map(|s| s.last_rssi)?,
+                    None => e.best_active_rssi,
                 };
                 let label = e.key.to_string();
                 let desc = format_compact!("M{} · m{}", e.key.major, e.key.minor);
@@ -566,14 +690,14 @@ impl ReaderBeaconRegistry {
                 {
                     return None;
                 }
-                Some((e.discovery_seq, label, desc.to_string(), pkts))
+                Some((e.discovery_seq, label, desc.to_string(), rssi))
             })
             .collect();
         items.sort_by_key(|a| a.0);
         items
             .into_iter()
             .take(40)
-            .map(|(_, k, desc, pkts)| (k, desc, pkts))
+            .map(|(_, k, desc, rssi)| (k, desc, rssi))
             .collect()
     }
 
@@ -793,7 +917,7 @@ fn build_unique_view(
     expanded_keys: &HashSet<ReaderBeaconKey>,
     now_ms: u64,
 ) -> ReaderUniqueView {
-    let (primary_reader, display_rssi, scoped_pkts, min_r, max_r, avg_r) = match scope {
+    let (primary_reader, display_rssi, rate_ppm, min_r, max_r, avg_r) = match scope {
         Some(code) => {
             if let Some(s) = entry.by_reader.get(code) {
                 let avg = if s.pkt_count > 0 {
@@ -804,16 +928,16 @@ fn build_unique_view(
                 (
                     code.to_owned(),
                     s.last_rssi,
-                    s.pkt_count,
+                    s.rolling_rate.rate_ppm(now_ms),
                     s.min_rssi,
                     s.max_rssi,
                     avg,
                 )
             } else {
-                agg_entry_stats(entry)
+                agg_entry_stats(entry, now_ms)
             }
         }
-        None => agg_entry_stats(entry),
+        None => agg_entry_stats(entry, now_ms),
     };
 
     let extra_readers = if scope.is_some() {
@@ -827,21 +951,25 @@ fn build_unique_view(
         entry
             .by_reader
             .values()
-            .map(|s| ReaderSightingView {
-                reader_code: s.reader_code.to_string(),
-                rssi: s.last_rssi,
-                rssi_bars: rssi_bars(s.last_rssi),
-                rssi_tone: rssi_tone(s.last_rssi),
-                avg_rssi: if s.pkt_count > 0 {
-                    (s.rssi_sum / s.pkt_count as i64) as i32
-                } else {
-                    i32::from(s.last_rssi)
-                },
-                min_rssi: s.min_rssi,
-                max_rssi: s.max_rssi,
-                pkt_count: s.pkt_count,
-                last_seen_ago: format_ago(now_ms.saturating_sub(s.last_seen_ms) / 1000),
-                is_strongest: s.reader_code == entry.strongest_reader,
+            .map(|s| {
+                let s_ppm = s.rolling_rate.rate_ppm(now_ms);
+                ReaderSightingView {
+                    reader_code: s.reader_code.to_string(),
+                    rssi: s.last_rssi,
+                    rssi_bars: rssi_bars(s.last_rssi),
+                    rssi_tone: rssi_tone(s.last_rssi),
+                    avg_rssi: if s.pkt_count > 0 {
+                        (s.rssi_sum / s.pkt_count as i64) as i32
+                    } else {
+                        i32::from(s.last_rssi)
+                    },
+                    min_rssi: s.min_rssi,
+                    max_rssi: s.max_rssi,
+                    rate_ppm: s_ppm,
+                    rate_label: format_rate_ppm(s_ppm),
+                    last_seen_ago: format_ago(now_ms.saturating_sub(s.last_seen_ms) / 1000),
+                    is_strongest: s.reader_code == entry.strongest_reader,
+                }
             })
             .collect()
     } else {
@@ -861,23 +989,39 @@ fn build_unique_view(
         min_rssi: min_r,
         max_rssi: max_r,
         avg_rssi: avg_r,
-        total_packets: scoped_pkts,
+        rate_ppm,
+        rate_label: format_rate_ppm(rate_ppm),
         last_seen_ago: format_ago(now_ms.saturating_sub(entry.last_seen_ms) / 1000),
         card_open,
         sightings,
     }
 }
 
-fn agg_entry_stats(entry: &ReaderUniqueEntry) -> (String, i8, u64, i8, i8, i32) {
+pub fn entry_rate_ppm(entry: &ReaderUniqueEntry, scope: Option<&str>, now_ms: u64) -> u32 {
+    match scope {
+        Some(code) => entry
+            .by_reader
+            .get(code)
+            .map(|s| s.rolling_rate.rate_ppm(now_ms))
+            .unwrap_or(0),
+        None => entry.by_reader.values().fold(0u32, |acc, s| {
+            acc.saturating_add(s.rolling_rate.rate_ppm(now_ms))
+        }),
+    }
+}
+
+fn agg_entry_stats(entry: &ReaderUniqueEntry, now_ms: u64) -> (String, i8, u32, i8, i8, i32) {
     let mut min_r = i8::MAX;
     let mut max_r = i8::MIN;
     let mut sum: i64 = 0;
     let mut cnt: u64 = 0;
+    let mut rate_ppm: u32 = 0;
     for s in entry.by_reader.values() {
         min_r = min_r.min(s.min_rssi);
         max_r = max_r.max(s.max_rssi);
         sum += s.rssi_sum;
         cnt += s.pkt_count;
+        rate_ppm = rate_ppm.saturating_add(s.rolling_rate.rate_ppm(now_ms));
     }
     let avg = if cnt > 0 {
         (sum / cnt as i64) as i32
@@ -887,7 +1031,7 @@ fn agg_entry_stats(entry: &ReaderUniqueEntry) -> (String, i8, u64, i8, i8, i32) 
     (
         entry.strongest_reader.to_string(),
         entry.best_active_rssi,
-        entry.total_packets,
+        rate_ppm,
         if min_r == i8::MAX {
             entry.best_active_rssi
         } else {

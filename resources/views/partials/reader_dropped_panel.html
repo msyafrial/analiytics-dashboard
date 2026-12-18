@@ -1,6 +1,6 @@
 <div class="drop-filter-strip">
   <button type="button" class="meta-chip {% if filter_all %}is-active{% endif %}" data-act="drop-reason" data-code="-1">
-    All <span class="mono-num">({{ total_dropped|format_num }})</span>
+    All (60s) <span class="mono-num">({{ total_dropped|format_num }})</span>
   </button>
   {% for cat in categories %}
   <button type="button" class="meta-chip {% if cat.active %}is-active{% endif %}" data-act="drop-reason" data-code="{{ cat.code }}">
@@ -13,7 +13,6 @@
   <table class="data-table">
     <thead>
       <tr>
-        <th>Seq</th>
         <th>Time</th>
         <th>Reader</th>
         <th>Major / Minor</th>
@@ -25,8 +24,7 @@
     <tbody>
       {% for row in rows %}
       <tr>
-        <td class="mono-num dim-text">{{ row.seq }}</td>
-        <td class="mono-num">{{ row.time_label }}</td>
+        <td class="mono-num nowrap-cell">{{ row.time_label }}</td>
         <td><span class="gw-chip mono-num">{{ row.reader_code }}</span></td>
         <td class="mono-num">{{ row.major_minor }}</td>
         <td class="mono-num">{{ row.rssi }} dBm</td>
@@ -36,7 +34,7 @@
       {% endfor %}
       {% if rows|length == 0 %}
       <tr>
-        <td colspan="7" class="empty-cell">No dropped frames recorded.</td>
+        <td colspan="6" class="empty-cell">No dropped frames recorded.</td>
       </tr>
       {% endif %}
     </tbody>

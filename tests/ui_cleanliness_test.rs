@@ -64,6 +64,11 @@ const TRACKED_UI_FILES: &[(&str, &str, &str)] = &[
         include_str!("../resources/views/layouts/app.html"),
     ),
     (
+        "resources/views/partials/analytics_strip.html",
+        "html",
+        include_str!("../resources/views/partials/analytics_strip.html"),
+    ),
+    (
         "resources/views/partials/command_bar_status.html",
         "html",
         include_str!("../resources/views/partials/command_bar_status.html"),

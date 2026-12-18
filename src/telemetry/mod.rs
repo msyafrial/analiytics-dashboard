@@ -6,6 +6,7 @@ pub mod frame44;
 pub mod gateway_fleet;
 pub mod mqtt_client;
 pub mod reader;
+pub mod realtime_metrics;
 pub mod registry;
 pub mod ring_buffer;
 pub mod ssr_renderer;

@@ -12,10 +12,13 @@ pub struct ReaderKpiSnapshot {
     pub active_readers: usize,
     pub total_readers: usize,
     pub unique_beacons: usize,
-    pub accepted_frames: u64,
+    pub active_5s: usize,
+    pub acceptance_rate: String,
+    pub acceptance_tone: &'static str,
     pub throughput_pps: u64,
-    pub dropped_frames: u64,
-    pub peak_pps: u64,
+    pub avg_pps_60s: u64,
+    pub dropped_60s: u64,
+    pub peak_pps_60s: u64,
     pub avg_rssi: String,
     pub broker_uptime: String,
 }
@@ -36,7 +39,7 @@ impl ReaderAggregator {
     pub fn tick_1hz(&self, fleet: &ReaderFleet, registry: &ReaderBeaconRegistry, now_ms: u64) {
         let total = registry.total_received();
         let accepted = registry.total_accepted();
-        let dropped: u64 = registry.global_drop_snapshot().iter().sum();
+        let dropped: u64 = registry.monotonic_drop_snapshot().iter().sum();
         let unique = registry.unique_count(None) as u64;
 
         self.fleet_tracker
@@ -46,6 +49,7 @@ impl ReaderAggregator {
         for code in fleet.keys() {
             let unique_rdr = registry.unique_count(Some(code.as_str())) as u64;
             if let Some(summary) = fleet.get_summary(code.as_str(), now_ms) {
+                let rdr_dropped = fleet.monotonic_drop_total(code.as_str());
                 let tracker = self
                     .reader_trackers
                     .entry(code.clone())
@@ -54,11 +58,12 @@ impl ReaderAggregator {
                 guard.step(
                     summary.total_packets,
                     summary.accepted_packets,
-                    summary.dropped_packets,
+                    rdr_dropped,
                     unique_rdr,
                     now_ms,
                 );
-                fleet.update_rate_snapshot(code.as_str(), guard.last_pps, unique_rdr);
+                let win = guard.window_60s_stats();
+                fleet.update_rate_snapshot(code.as_str(), guard.last_pps, unique_rdr, win);
             }
         }
     }
@@ -75,45 +80,49 @@ impl ReaderAggregator {
             .avg_rssi(scope)
             .map(|r| format!("{r} dBm"))
             .unwrap_or_else(|| String::from("--"));
+        let active_5s = registry.active_5s_count(scope, now_ms);
 
         match scope {
             None => {
                 let guard = self.fleet_tracker.lock();
-                let dropped: u64 = registry.global_drop_snapshot().iter().sum();
+                let win = guard.window_60s_stats();
+                let dropped_60s: u64 = registry.drop_60s_snapshot(now_ms).iter().sum();
                 ReaderKpiSnapshot {
                     active_readers: fleet.count_online(),
                     total_readers: fleet.count_total(),
                     unique_beacons: registry.unique_count(None),
-                    accepted_frames: registry.total_accepted(),
+                    active_5s,
+                    acceptance_rate: win.acceptance_label(),
+                    acceptance_tone: win.acceptance_tone(),
                     throughput_pps: guard.last_pps,
-                    dropped_frames: dropped,
-                    peak_pps: guard.peak_pps,
+                    avg_pps_60s: win.avg_pps_60s,
+                    dropped_60s,
+                    peak_pps_60s: win.peak_pps_60s,
                     avg_rssi,
                     broker_uptime: broker_agg.uptime_string(now_ms),
                 }
             }
             Some(code) => {
                 let summary = fleet.get_summary(code, now_ms);
-                let (accepted, dropped, cur_pps, peak_pps) = summary
-                    .as_ref()
-                    .map(|s| {
-                        (
-                            s.accepted_packets,
-                            s.dropped_packets,
-                            s.current_pps,
-                            s.peak_pps,
-                        )
-                    })
-                    .unwrap_or((0, 0, 0, 0));
+                let win = self
+                    .reader_trackers
+                    .get(code)
+                    .map(|t| t.lock().window_60s_stats())
+                    .unwrap_or_default();
+                let dropped_60s: u64 = fleet.drop_snapshot(Some(code), now_ms).iter().sum();
+                let cur_pps = summary.as_ref().map_or(0, |s| s.current_pps);
                 let is_online = summary.as_ref().is_some_and(|s| s.status == "online");
                 ReaderKpiSnapshot {
                     active_readers: usize::from(is_online),
                     total_readers: usize::from(summary.is_some()),
                     unique_beacons: registry.unique_count(Some(code)),
-                    accepted_frames: accepted,
+                    active_5s,
+                    acceptance_rate: win.acceptance_label(),
+                    acceptance_tone: win.acceptance_tone(),
                     throughput_pps: cur_pps,
-                    dropped_frames: dropped,
-                    peak_pps,
+                    avg_pps_60s: win.avg_pps_60s,
+                    dropped_60s,
+                    peak_pps_60s: win.peak_pps_60s,
                     avg_rssi,
                     broker_uptime: broker_agg.uptime_string(now_ms),
                 }

@@ -35,6 +35,10 @@ pub async fn index(
         .cloned()
         .unwrap_or_default();
     let kpi_grid = fragments.get("kpi_grid").cloned().unwrap_or_default();
+    let analytics_strip = fragments
+        .get("analytics_strip")
+        .cloned()
+        .unwrap_or_default();
     let inspector_body = fragments.get("inspector_body").cloned().unwrap_or_default();
     let mac_options = fragments.get("mac_options").cloned().unwrap_or_default();
     let initial_perf = serde_json::to_string(&runtime.aggregator.perf_series(None))
@@ -58,6 +62,7 @@ pub async fn index(
             is_admin => is_admin,
             cmd_status => cmd_status,
             kpi_grid => kpi_grid,
+            analytics_strip => analytics_strip,
             inspector_body => inspector_body,
             mac_options => mac_options,
             initial_perf => initial_perf,

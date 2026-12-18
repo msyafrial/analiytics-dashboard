@@ -1,5 +1,5 @@
-use crate::telemetry::filter_engine::AtomicDropCounters;
 use crate::telemetry::gateway_fleet::{GatewayStatus, TokenBucket, format_ago};
+use crate::telemetry::realtime_metrics::{SlidingDropWindow, Window60sStats};
 use crate::telemetry::types::DropReason;
 use ahash::RandomState;
 use compact_str::CompactString;
@@ -18,8 +18,12 @@ pub struct ReaderRuntimeState {
     pub accepted_packets: AtomicU64,
     pub current_pps: AtomicU64,
     pub peak_pps: AtomicU64,
+    pub peak_pps_60s: AtomicU64,
+    pub accepted_60s: AtomicU64,
+    pub dropped_60s: AtomicU64,
+    pub total_60s: AtomicU64,
     pub active_beacons: AtomicU64,
-    pub drops: AtomicDropCounters,
+    pub drops: SlidingDropWindow,
     pub bucket: TokenBucket,
 }
 
@@ -31,9 +35,14 @@ pub struct ReaderSummaryView {
     pub last_seen_ago: String,
     pub current_pps: u64,
     pub peak_pps: u64,
+    pub peak_pps_60s: u64,
     pub accepted_packets: u64,
     pub dropped_packets: u64,
     pub total_packets: u64,
+    pub accepted_60s: u64,
+    pub dropped_60s: u64,
+    pub accept_pct_label: String,
+    pub accept_pct_tone: &'static str,
     pub active_beacons: u64,
 }
 
@@ -76,8 +85,12 @@ impl ReaderFleet {
                 accepted_packets: AtomicU64::new(0),
                 current_pps: AtomicU64::new(0),
                 peak_pps: AtomicU64::new(0),
+                peak_pps_60s: AtomicU64::new(0),
+                accepted_60s: AtomicU64::new(0),
+                dropped_60s: AtomicU64::new(0),
+                total_60s: AtomicU64::new(0),
                 active_beacons: AtomicU64::new(0),
-                drops: AtomicDropCounters::default(),
+                drops: SlidingDropWindow::default(),
                 bucket: TokenBucket::new(self.rate_limit_pps, now_ms),
             });
         true
@@ -102,7 +115,9 @@ impl ReaderFleet {
         if entry.bucket.try_consume(1, now_ms) {
             true
         } else {
-            entry.drops.increment(DropReason::RateBufferOverflow);
+            entry
+                .drops
+                .record(DropReason::RateBufferOverflow, 1, now_ms);
             false
         }
     }
@@ -113,18 +128,32 @@ impl ReaderFleet {
         }
     }
 
-    pub fn record_drop(&self, reader_code: &str, reason: DropReason) {
+    pub fn record_drop(&self, reader_code: &str, reason: DropReason, now_ms: u64) {
         if let Some(entry) = self.readers.get(reader_code) {
-            entry.drops.increment(reason);
+            entry.drops.record(reason, 1, now_ms);
         }
     }
 
-    pub fn update_rate_snapshot(&self, reader_code: &str, current_pps: u64, active_beacons: u64) {
+    pub fn update_rate_snapshot(
+        &self,
+        reader_code: &str,
+        current_pps: u64,
+        active_beacons: u64,
+        win: Window60sStats,
+    ) {
         if let Some(entry) = self.readers.get(reader_code) {
             entry.current_pps.store(current_pps, Ordering::Relaxed);
             entry
                 .active_beacons
                 .store(active_beacons, Ordering::Relaxed);
+            entry
+                .peak_pps_60s
+                .store(win.peak_pps_60s, Ordering::Relaxed);
+            entry
+                .accepted_60s
+                .store(win.accepted_60s, Ordering::Relaxed);
+            entry.dropped_60s.store(win.dropped_60s, Ordering::Relaxed);
+            entry.total_60s.store(win.total_60s, Ordering::Relaxed);
             let mut prev = entry.peak_pps.load(Ordering::Relaxed);
             while current_pps > prev {
                 match entry.peak_pps.compare_exchange_weak(
@@ -170,6 +199,11 @@ impl ReaderFleet {
                 } else {
                     format_ago(now_ms.saturating_sub(last_hb) / 1000)
                 };
+                let accepted_60s = entry.accepted_60s.load(Ordering::Relaxed);
+                let dropped_60s = entry.dropped_60s.load(Ordering::Relaxed);
+                let total_60s = entry.total_60s.load(Ordering::Relaxed);
+                let win_view =
+                    Window60sStats::from_tuples([(total_60s, accepted_60s, dropped_60s)]);
                 ReaderSummaryView {
                     reader_code: entry.reader_code.to_string(),
                     status: entry.status.read().as_str(),
@@ -177,9 +211,14 @@ impl ReaderFleet {
                     last_seen_ago: format_ago(now_ms.saturating_sub(last_seen) / 1000),
                     current_pps: entry.current_pps.load(Ordering::Relaxed),
                     peak_pps: entry.peak_pps.load(Ordering::Relaxed),
+                    peak_pps_60s: entry.peak_pps_60s.load(Ordering::Relaxed),
                     accepted_packets: entry.accepted_packets.load(Ordering::Relaxed),
-                    dropped_packets: entry.drops.total(),
+                    dropped_packets: entry.drops.window_60s_total(now_ms),
                     total_packets: entry.total_packets.load(Ordering::Relaxed),
+                    accepted_60s,
+                    dropped_60s,
+                    accept_pct_label: win_view.acceptance_label(),
+                    accept_pct_tone: win_view.acceptance_tone(),
                     active_beacons: entry.active_beacons.load(Ordering::Relaxed),
                 }
             })
@@ -209,17 +248,24 @@ impl ReaderFleet {
         self.readers.iter().map(|e| e.key().clone()).collect()
     }
 
-    pub fn drop_snapshot(&self, reader_code: Option<&str>) -> [u64; 8] {
+    pub fn monotonic_drop_total(&self, reader_code: &str) -> u64 {
+        self.readers
+            .get(reader_code)
+            .map(|r| r.drops.monotonic_snapshot().iter().sum())
+            .unwrap_or(0)
+    }
+
+    pub fn drop_snapshot(&self, reader_code: Option<&str>, now_ms: u64) -> [u64; 8] {
         match reader_code {
             Some(code) => self
                 .readers
                 .get(code)
-                .map(|r| r.drops.snapshot())
+                .map(|r| r.drops.window_60s_snapshot(now_ms))
                 .unwrap_or([0; 8]),
             None => {
                 let mut sum = [0u64; 8];
                 for entry in self.readers.iter() {
-                    let s = entry.drops.snapshot();
+                    let s = entry.drops.window_60s_snapshot(now_ms);
                     for (acc, v) in sum.iter_mut().zip(s.iter()) {
                         *acc = acc.saturating_add(*v);
                     }
@@ -235,6 +281,10 @@ impl ReaderFleet {
             entry.accepted_packets.store(0, Ordering::Relaxed);
             entry.current_pps.store(0, Ordering::Relaxed);
             entry.peak_pps.store(0, Ordering::Relaxed);
+            entry.peak_pps_60s.store(0, Ordering::Relaxed);
+            entry.accepted_60s.store(0, Ordering::Relaxed);
+            entry.dropped_60s.store(0, Ordering::Relaxed);
+            entry.total_60s.store(0, Ordering::Relaxed);
             entry.active_beacons.store(0, Ordering::Relaxed);
             entry.drops.reset();
         }

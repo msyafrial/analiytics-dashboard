@@ -1,5 +1,5 @@
 <div class="table-scroll">
-  <table class="data-table">
+  <table class="data-table gateways-table">
     <thead>
       <tr>
         <th>Gateway</th>
@@ -8,8 +8,8 @@
         <th>IP Address</th>
         <th>Firmware</th>
         <th>Status</th>
-        <th>Rate / Peak</th>
-        <th>Accepted / Drops</th>
+        <th>Rate / Peak (60s)</th>
+        <th>60s Pass / Drop</th>
         <th>MACs</th>
         <th>Seen</th>
         <th class="text-right">Controls</th>
@@ -32,8 +32,8 @@
         <td class="nowrap-cell">
           <span class="status-pill is-{{ gw.status }}">{{ gw.status|upper }}</span>
         </td>
-        <td class="mono-num nowrap-cell">{{ gw.current_pps }} / {{ gw.peak_pps }} pps</td>
-        <td class="mono-num nowrap-cell">{{ gw.accepted_packets|format_num }} / <span class="{% if gw.dropped_packets > 0 %}tone-bad{% endif %}">{{ gw.dropped_packets|format_num }}</span></td>
+        <td class="mono-num nowrap-cell">{{ gw.current_pps }} / {{ gw.peak_pps_60s }} pps</td>
+        <td class="mono-num nowrap-cell"><span class="{{ gw.accept_pct_tone }}">{{ gw.accept_pct_label }}</span> / <span class="{% if gw.dropped_60s > 0 %}tone-bad{% endif %}">{{ gw.dropped_60s|format_num }}</span></td>
         <td class="mono-num nowrap-cell">{{ gw.active_macs }}</td>
         <td class="mono-num dim-text nowrap-cell">{{ gw.last_seen_ago }}</td>
         <td class="text-right">
