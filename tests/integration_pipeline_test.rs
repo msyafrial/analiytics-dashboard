@@ -26,6 +26,10 @@ use tokio_rustls::rustls::ServerConfig;
 fn test_app_config() -> AppConfig {
     let mut cfg = AppConfig::load_from_env().expect("env loaded");
     cfg.mqtt_enabled = false;
+    cfg.mqtt_topic_prefixes = vec![
+        TopicPrefix::parse("ar").expect("ar"),
+        TopicPrefix::parse("sg").expect("sg"),
+    ];
     cfg.telemetry_max_unique_devices = 64;
     cfg.telemetry_gateway_rate_limit_pps = 50_000;
     cfg
