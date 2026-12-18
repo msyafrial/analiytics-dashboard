@@ -5,20 +5,29 @@ COPY resources/ ./resources/
 RUN npm ci && npm run build
 
 FROM rust:1-bookworm AS builder
-ARG TARGETARCH
 ENV RUSTUP_TOOLCHAIN=stable
 RUN apt-get update && apt-get install -y --no-install-recommends cmake pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY database/ ./database/
+RUN mkdir -p src/bin \
+    && printf 'pub fn _dummy() {}\n' > src/lib.rs \
+    && printf 'fn main() { app::_dummy(); }\n' > src/main.rs \
+    && printf 'fn main() {}\n' > src/bin/ble_simulator.rs \
+    && cargo build --release --locked --bin analitics-dashbord \
+    && rm -rf src \
+       /app/target/release/.fingerprint/analitics-dashbord-* \
+       /app/target/release/.fingerprint/app-* \
+       /app/target/release/analitics-dashbord* \
+       /app/target/release/deps/analitics_dashbord* \
+       /app/target/release/deps/libapp-*
+
 COPY resources/ ./resources/
 COPY src/ ./src/
 COPY --from=frontend /app/public ./public
-RUN --mount=type=cache,id=cargo-reg-${TARGETARCH},target=/usr/local/cargo/registry \
-    --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git \
-    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/app/target \
-    cargo build --release --locked --bin analitics-dashbord && \
-    cp /app/target/release/analitics-dashbord /usr/local/bin/analitics-dashbord
+RUN find src -type f -name '*.rs' -exec touch {} + \
+    && cargo build --release --locked --bin analitics-dashbord \
+    && cp /app/target/release/analitics-dashbord /usr/local/bin/analitics-dashbord
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata && rm -rf /var/lib/apt/lists/* \
