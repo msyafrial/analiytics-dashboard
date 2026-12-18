@@ -1,0 +1,17 @@
+<div class="cmd-status-strip">
+  <span class="conn-pill {% if broker_connected %}is-on{% else %}is-off{% endif %}">
+    <span class="live-dot"></span>
+    <span class="mono-num">{{ broker_label }}</span>
+  </span>
+  <span class="meta-chip mono-num">{{ topics_label }}</span>
+  <label class="scope-picker">
+    <span class="scope-lbl">Scope</span>
+    <select id="readerScopeSelect" class="scope-select mono-num" data-act="scope" aria-label="Reader Scope">
+      <option value="all" {% if active_scope == "all" %}selected{% endif %}>All Readers ({{ online_count }}/{{ total_readers }})</option>
+      {% for r in readers %}
+      <option value="{{ r.reader_code }}" {% if active_scope == r.reader_code %}selected{% endif %}>{{ r.reader_code }} · {{ r.current_pps }} pps</option>
+      {% endfor %}
+    </select>
+  </label>
+</div>
+

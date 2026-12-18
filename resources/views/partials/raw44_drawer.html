@@ -1,0 +1,15 @@
+<div class="raw-drawer">
+  <div class="raw-strip">
+    <span class="raw-seg seg-ts" title="Timestamp (4B)"><b>0..3 TS</b><code class="mono-num">{{ raw.timestamp_hex }}</code></span>
+    <span class="raw-seg seg-mac" title="MAC Address (6B)"><b>4..9 MAC</b><code class="mono-num">{{ raw.mac_hex }}</code></span>
+    <span class="raw-seg seg-pdu" title="PDU Type (1B)"><b>10 {{ raw.pdu_label }}</b><code class="mono-num">{{ raw.pdu_hex }}</code></span>
+    <span class="raw-seg seg-rssi" title="RSSI (1B)"><b>11 {{ raw.rssi_dbm }} dBm</b><code class="mono-num">{{ raw.rssi_hex }}</code></span>
+    <span class="raw-seg seg-len" title="AD Len (1B)"><b>12 Len {{ raw.payload_len }}B</b><code class="mono-num">{{ raw.len_hex }}</code></span>
+    <span class="raw-seg seg-ad" title="AD Payload (31B)"><b>13..43 AD Payload</b><code class="mono-num">{{ raw.ad_hex }}</code></span>
+  </div>
+  <div class="raw-copy-row">
+    <code class="mono-num raw-full">{{ raw.full_hex }}</code>
+    <button type="button" class="btn-secondary btn-xs" data-act="copy-hex" data-hex="{{ raw.full_hex }}">Copy Hex</button>
+  </div>
+</div>
+

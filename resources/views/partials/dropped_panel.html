@@ -1,0 +1,43 @@
+<div class="drop-filter-strip">
+  <button type="button" class="meta-chip {% if filter_all %}is-active{% endif %}" data-act="drop-reason" data-code="-1">
+    All <span class="mono-num">({{ total_dropped|format_num }})</span>
+  </button>
+  {% for cat in categories %}
+  <button type="button" class="meta-chip {% if cat.active %}is-active{% endif %}" data-act="drop-reason" data-code="{{ cat.code }}">
+    {{ cat.label }} <span class="mono-num">({{ cat.count|format_num }})</span>
+  </button>
+  {% endfor %}
+</div>
+
+<div class="table-scroll">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Seq</th>
+        <th>Gateway</th>
+        <th>MAC Address</th>
+        <th>RSSI</th>
+        <th>Drop Reason</th>
+        <th>Diagnostic Detail</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="mono-num dim-text">{{ row.seq }}</td>
+        <td><span class="gw-chip mono-num">{{ row.gateway_key }}</span></td>
+        <td class="mono-num">{{ row.mac }}</td>
+        <td class="mono-num">{{ row.rssi }} dBm</td>
+        <td><span class="status-pill is-bad">{{ row.reason_label }}</span></td>
+        <td class="mono-num dim-text">{{ row.detail }}</td>
+      </tr>
+      {% endfor %}
+      {% if rows|length == 0 %}
+      <tr>
+        <td colspan="6" class="empty-cell">No dropped frames recorded.</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+

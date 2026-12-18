@@ -1,0 +1,47 @@
+<div class="table-scroll">
+  <table class="data-table fifo-table">
+    <colgroup>
+      <col class="fifo-col-time">
+      <col class="fifo-col-gateway">
+      <col class="fifo-col-mac">
+      <col class="fifo-col-protocol">
+      <col class="fifo-col-rssi">
+      <col class="fifo-col-pdu">
+      <col class="fifo-col-summary">
+    </colgroup>
+    <thead>
+      <tr>
+        <th>Time</th>
+        <th>Gateway</th>
+        <th>MAC Address</th>
+        <th>Protocol</th>
+        <th>RSSI</th>
+        <th>PDU / Len</th>
+        <th>Decoded Summary</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="mono-num">{{ row.time_label }}</td>
+        <td><span class="gw-chip mono-num">{{ row.gateway_key }}</span></td>
+        <td class="mono-num strong-text">{{ row.mac }}</td>
+        <td>
+          <span class="proto-tag">
+            <i class="p-dot vendor-{{ row.vendor_class }}"></i>
+            <span>{{ row.protocol_label }}</span>
+          </span>
+        </td>
+        <td class="mono-num rssi-{{ row.rssi_tone }}">{{ row.rssi }} dBm</td>
+        <td class="mono-num dim-text">{{ row.pdu_label }} · {{ row.payload_len }}B</td>
+        <td class="truncate-cell" title="{{ row.summary }}">{{ row.summary }}</td>
+      </tr>
+      {% endfor %}
+      {% if rows|length == 0 %}
+      <tr>
+        <td colspan="7" class="empty-cell">Waiting for BLE frames on subscribed MQTT prefixes...</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>

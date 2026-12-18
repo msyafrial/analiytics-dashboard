@@ -1,0 +1,58 @@
+{% extends "layouts.app" %}
+
+{% block content %}
+<header class="command-bar">
+  <div class="cmd-left">
+    <h1 class="page-heading">Security & Operations Audit Log</h1>
+    <span class="meta-chip mono-num">Latest {{ logs|length }} entries</span>
+  </div>
+  <div class="cmd-right">
+    <button type="button" class="btn-icon" data-act="toggle-theme" aria-label="Toggle Theme" title="Toggle Theme">
+      <svg class="ico theme-ico-dark">
+        <use href="#i-sun" />
+      </svg>
+      <svg class="ico theme-ico-light">
+        <use href="#i-moon" />
+      </svg>
+    </button>
+  </div>
+</header>
+
+<div class="page-stack">
+  <section class="panel-card table-card audit-table-card">
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Timestamp</th>
+            <th>Actor</th>
+            <th>Action</th>
+            <th>Target</th>
+            <th>Client IP</th>
+            <th>Metadata</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in logs %}
+          <tr>
+            <td class="mono-num">{{ row.id }}</td>
+            <td class="mono-num">{{ row.created_at }}</td>
+            <td class="mono-num">#{{ row.user_id }}</td>
+            <td><span class="meta-chip">{{ row.action }}</span></td>
+            <td class="mono-num">{{ row.target }}</td>
+            <td class="mono-num">{{ row.ip }}</td>
+            <td class="mono-num truncate-cell">{{ row.metadata }}</td>
+          </tr>
+          {% endfor %}
+          {% if logs|length == 0 %}
+          <tr>
+            <td colspan="7" class="empty-cell">No audit events recorded.</td>
+          </tr>
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+{% endblock %}

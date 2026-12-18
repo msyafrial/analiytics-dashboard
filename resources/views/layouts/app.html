@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{ csrf_token() }}">
+  <title>{{ page_title|default("Cubeacon Telemetry") }} · {{ app_name }}</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230ea5e9' stroke-width='2.2'%3E%3Cpath d='M2 12h4l3-7 6 14 3-7h4'/%3E%3C/svg%3E">
+  <script nonce="{{ csp_nonce() }}">
+    (function(){try{if(localStorage.getItem('cb_theme')==='light'){document.documentElement.setAttribute('data-theme','light');}}catch(e){}})();
+  </script>
+  <link rel="stylesheet" href="/build/app.css">
+</head>
+<body class="app-body">
+  {% include "partials.icon_sprite" %}
+  <div class="app-shell">
+    <aside class="side-rail" id="sideRail" aria-label="Primary Navigation">
+      <div class="rail-brand">
+        <span class="brand-mark"><svg class="ico"><use href="#i-pulse"/></svg></span>
+        <span class="brand-copy">
+          <strong class="brand-title">CUBEACON</strong>
+          <small class="brand-sub">TELEMETRY FLEET</small>
+        </span>
+      </div>
+
+      <nav class="rail-nav">
+        <a href="/" class="rail-link {% if active_nav == 'overview' %}is-active{% endif %}">
+          <svg class="ico"><use href="#i-pulse"/></svg>
+          <span class="rail-text">Overview</span>
+        </a>
+        <a href="/reader" class="rail-link {% if active_nav == 'reader' %}is-active{% endif %}">
+          <svg class="ico"><use href="#i-radar"/></svg>
+          <span class="rail-text">Reader</span>
+        </a>
+        {% if is_admin %}
+        <a href="/brokers" class="rail-link {% if active_nav == 'brokers' %}is-active{% endif %}">
+          <svg class="ico"><use href="#i-router"/></svg>
+          <span class="rail-text">MQTT Brokers</span>
+        </a>
+        <a href="/audit" class="rail-link {% if active_nav == 'audit' %}is-active{% endif %}">
+          <svg class="ico"><use href="#i-shield"/></svg>
+          <span class="rail-text">Audit Log</span>
+        </a>
+        {% endif %}
+      </nav>
+
+      <div class="rail-footer">
+        <div class="user-card">
+          <div class="user-meta">
+            <strong class="user-name">{{ user_name|default("Operator") }}</strong>
+            <span class="role-badge">{{ user_role|default("engineer")|upper }}</span>
+          </div>
+          <form method="POST" action="/logout" class="logout-form">
+            {{ csrf_field() }}
+            <button type="submit" class="btn-icon" title="Sign out" aria-label="Sign out">
+              <svg class="ico"><use href="#i-logout"/></svg>
+            </button>
+          </form>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-column">
+      {% block content %}{% endblock %}
+    </div>
+  </div>
+
+  <nav class="mobile-bottom-nav" aria-label="Mobile Navigation">
+    <a href="/" class="mob-nav-item {% if active_nav == 'overview' %}is-active{% endif %}">
+      <svg class="ico"><use href="#i-pulse"/></svg>
+      <span>Overview</span>
+    </a>
+    <a href="/reader" class="mob-nav-item {% if active_nav == 'reader' %}is-active{% endif %}">
+      <svg class="ico"><use href="#i-radar"/></svg>
+      <span>Reader</span>
+    </a>
+    {% if is_admin %}
+    <a href="/brokers" class="mob-nav-item {% if active_nav == 'brokers' %}is-active{% endif %}">
+      <svg class="ico"><use href="#i-router"/></svg>
+      <span>Brokers</span>
+    </a>
+    <a href="/audit" class="mob-nav-item {% if active_nav == 'audit' %}is-active{% endif %}">
+      <svg class="ico"><use href="#i-shield"/></svg>
+      <span>Audit</span>
+    </a>
+    {% endif %}
+    <button type="button" class="mob-nav-item" data-act="toggle-theme" aria-label="Toggle Theme">
+      <svg class="ico theme-ico-dark"><use href="#i-sun"/></svg>
+      <svg class="ico theme-ico-light"><use href="#i-moon"/></svg>
+      <span>Theme</span>
+    </button>
+  </nav>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <div class="palette-backdrop" id="cmdPaletteBackdrop" hidden>
+    <div class="palette-dialog" role="dialog" aria-modal="true" aria-label="Command Palette">
+      <div class="palette-head">
+        <svg class="ico"><use href="#i-search"/></svg>
+        <input type="text" id="cmdPaletteInput" class="palette-input" placeholder="Switch gateway, tab, or export..." autocomplete="off">
+        <kbd class="kbd-chip">ESC</kbd>
+      </div>
+      <div class="palette-list" id="cmdPaletteList"></div>
+    </div>
+  </div>
+
+  <script type="module" src="/build/app.js" nonce="{{ csp_nonce() }}"></script>
+</body>
+</html>
+

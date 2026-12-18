@@ -1,0 +1,21 @@
+services:
+  analitics-dashbord:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/${GITHUB_REPOSITORY_OWNER:-local}/analitics-dashbord:latest
+    container_name: analitics-dashbord
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8000
+      MALLOC_ARENA_MAX: "2"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./storage:/app/storage
+    mem_limit: 256m
+    mem_reservation: 64m
+

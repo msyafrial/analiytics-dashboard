@@ -1,0 +1,59 @@
+<div class="table-scroll">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Gateway</th>
+        <th>Prefix</th>
+        <th>Model / Uplink</th>
+        <th>IP Address</th>
+        <th>Firmware</th>
+        <th>Status</th>
+        <th>Rate / Peak</th>
+        <th>Accepted / Drops</th>
+        <th>MACs</th>
+        <th>Seen</th>
+        <th class="text-right">Controls</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for gw in gateways %}
+      <tr>
+        <td class="nowrap-cell">
+          <div class="gw-title-cell">
+            <strong>{{ gw.display_name }}</strong>
+            {% if gw.zone %}<span class="meta-chip">{{ gw.zone }}</span>{% endif %}
+          </div>
+          <div class="mono-num dim-text xs-text">{{ gw.key }}</div>
+        </td>
+        <td class="mono-num nowrap-cell">{{ gw.prefix }}/+</td>
+        <td class="nowrap-cell">{{ gw.model }} · {{ gw.uplink_mode }}</td>
+        <td class="mono-num nowrap-cell">{{ gw.ip_addr }}</td>
+        <td class="mono-num nowrap-cell">{{ gw.firm_ver }}</td>
+        <td class="nowrap-cell">
+          <span class="status-pill is-{{ gw.status }}">{{ gw.status|upper }}</span>
+        </td>
+        <td class="mono-num nowrap-cell">{{ gw.current_pps }} / {{ gw.peak_pps }} pps</td>
+        <td class="mono-num nowrap-cell">{{ gw.accepted_packets|format_num }} / <span class="{% if gw.dropped_packets > 0 %}tone-bad{% endif %}">{{ gw.dropped_packets|format_num }}</span></td>
+        <td class="mono-num nowrap-cell">{{ gw.active_macs }}</td>
+        <td class="mono-num dim-text nowrap-cell">{{ gw.last_seen_ago }}</td>
+        <td class="text-right">
+          <div class="row-actions">
+            <button type="button" class="btn-secondary btn-xs {% if active_scope == gw.key %}is-active{% endif %}" data-act="scope-set" data-scope="{{ gw.key }}">Focus</button>
+            <button type="button" class="btn-secondary btn-xs" data-act="gw-cmd" data-prefix="{{ gw.prefix }}" data-gw="{{ gw.device_id }}" data-cmd="ping">Ping</button>
+            <button type="button" class="btn-secondary btn-xs" data-act="gw-cmd" data-prefix="{{ gw.prefix }}" data-gw="{{ gw.device_id }}" data-cmd="identify">Identify</button>
+            {% if is_admin %}
+            <button type="button" class="btn-danger btn-xs" data-act="gw-cmd" data-prefix="{{ gw.prefix }}" data-gw="{{ gw.device_id }}" data-cmd="reboot">Reboot</button>
+            {% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+      {% if gateways|length == 0 %}
+      <tr>
+        <td colspan="11" class="empty-cell">No gateways discovered on subscribed MQTT prefixes yet.</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+

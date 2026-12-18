@@ -1,0 +1,171 @@
+use crate::telemetry::aggregator::{PerfPoint, RateTracker, TelemetryAggregator};
+use crate::telemetry::reader::fleet::ReaderFleet;
+use crate::telemetry::reader::registry::ReaderBeaconRegistry;
+use ahash::RandomState;
+use compact_str::CompactString;
+use dashmap::DashMap;
+use parking_lot::Mutex;
+use serde::Serialize;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReaderKpiSnapshot {
+    pub active_readers: usize,
+    pub total_readers: usize,
+    pub unique_beacons: usize,
+    pub accepted_frames: u64,
+    pub throughput_pps: u64,
+    pub dropped_frames: u64,
+    pub peak_pps: u64,
+    pub avg_rssi: String,
+    pub broker_uptime: String,
+}
+
+pub struct ReaderAggregator {
+    fleet_tracker: Mutex<RateTracker>,
+    reader_trackers: DashMap<CompactString, Mutex<RateTracker>, RandomState>,
+}
+
+impl ReaderAggregator {
+    pub fn new() -> Self {
+        Self {
+            fleet_tracker: Mutex::new(RateTracker::new()),
+            reader_trackers: DashMap::with_capacity_and_hasher(64, RandomState::new()),
+        }
+    }
+
+    pub fn tick_1hz(&self, fleet: &ReaderFleet, registry: &ReaderBeaconRegistry, now_ms: u64) {
+        let total = registry.total_received();
+        let accepted = registry.total_accepted();
+        let dropped: u64 = registry.global_drop_snapshot().iter().sum();
+        let unique = registry.unique_count(None) as u64;
+
+        self.fleet_tracker
+            .lock()
+            .step(total, accepted, dropped, unique, now_ms);
+
+        for code in fleet.keys() {
+            let unique_rdr = registry.unique_count(Some(code.as_str())) as u64;
+            if let Some(summary) = fleet.get_summary(code.as_str(), now_ms) {
+                let tracker = self
+                    .reader_trackers
+                    .entry(code.clone())
+                    .or_insert_with(|| Mutex::new(RateTracker::new()));
+                let mut guard = tracker.lock();
+                guard.step(
+                    summary.total_packets,
+                    summary.accepted_packets,
+                    summary.dropped_packets,
+                    unique_rdr,
+                    now_ms,
+                );
+                fleet.update_rate_snapshot(code.as_str(), guard.last_pps, unique_rdr);
+            }
+        }
+    }
+
+    pub fn kpi_snapshot(
+        &self,
+        fleet: &ReaderFleet,
+        registry: &ReaderBeaconRegistry,
+        broker_agg: &TelemetryAggregator,
+        scope: Option<&str>,
+        now_ms: u64,
+    ) -> ReaderKpiSnapshot {
+        let avg_rssi = registry
+            .avg_rssi(scope)
+            .map(|r| format!("{r} dBm"))
+            .unwrap_or_else(|| String::from("--"));
+
+        match scope {
+            None => {
+                let guard = self.fleet_tracker.lock();
+                let dropped: u64 = registry.global_drop_snapshot().iter().sum();
+                ReaderKpiSnapshot {
+                    active_readers: fleet.count_online(),
+                    total_readers: fleet.count_total(),
+                    unique_beacons: registry.unique_count(None),
+                    accepted_frames: registry.total_accepted(),
+                    throughput_pps: guard.last_pps,
+                    dropped_frames: dropped,
+                    peak_pps: guard.peak_pps,
+                    avg_rssi,
+                    broker_uptime: broker_agg.uptime_string(now_ms),
+                }
+            }
+            Some(code) => {
+                let summary = fleet.get_summary(code, now_ms);
+                let (accepted, dropped, cur_pps, peak_pps) = summary
+                    .as_ref()
+                    .map(|s| {
+                        (
+                            s.accepted_packets,
+                            s.dropped_packets,
+                            s.current_pps,
+                            s.peak_pps,
+                        )
+                    })
+                    .unwrap_or((0, 0, 0, 0));
+                let is_online = summary.as_ref().is_some_and(|s| s.status == "online");
+                ReaderKpiSnapshot {
+                    active_readers: usize::from(is_online),
+                    total_readers: usize::from(summary.is_some()),
+                    unique_beacons: registry.unique_count(Some(code)),
+                    accepted_frames: accepted,
+                    throughput_pps: cur_pps,
+                    dropped_frames: dropped,
+                    peak_pps,
+                    avg_rssi,
+                    broker_uptime: broker_agg.uptime_string(now_ms),
+                }
+            }
+        }
+    }
+
+    pub fn perf_series(&self, scope: Option<&str>) -> Vec<PerfPoint> {
+        match scope {
+            None => self.fleet_tracker.lock().history(),
+            Some(code) => self
+                .reader_trackers
+                .get(code)
+                .map(|t| t.lock().history())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.fleet_tracker.lock().reset();
+        for tracker in self.reader_trackers.iter() {
+            tracker.lock().reset();
+        }
+    }
+}
+
+impl Default for ReaderAggregator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn spawn_reader_aggregator_loop(
+    reader: std::sync::Arc<crate::telemetry::reader::ReaderTelemetryState>,
+) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(250));
+        let stale_after_ms = reader.hb_stale_sec.max(3) * 1_000;
+        let beacon_stale_ms = reader.beacon_stale_ttl_sec.max(10) * 1_000;
+        let mut tick_250: u64 = 0;
+        loop {
+            ticker.tick().await;
+            tick_250 = tick_250.wrapping_add(1);
+            let now_ms = crate::telemetry::gateway_fleet::current_epoch_ms();
+            reader.registry.sample_rssi_tick(tick_250, now_ms);
+            if tick_250.is_multiple_of(4) {
+                reader.registry.evict_stale_beacons(now_ms, beacon_stale_ms);
+                reader.fleet.watchdog_tick(stale_after_ms, now_ms);
+                reader
+                    .aggregator
+                    .tick_1hz(&reader.fleet, &reader.registry, now_ms);
+            }
+        }
+    });
+}

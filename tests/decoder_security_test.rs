@@ -1,0 +1,459 @@
+use app::security::cmd_signer::{GatewayCommandKind, sign_gateway_command};
+use app::security::crypto_box::CryptoBox;
+use app::security::csv_sanitizer::sanitize_formula_text;
+use app::security::ssrf::{SsrfPolicy, is_always_blocked_ip, validate_socket_addr};
+use app::security::topic_guard::{
+    DemuxedTopic, ReaderTopicPolicy, build_subscriptions, demux_mqtt_topic,
+    demux_mqtt_topic_with_reader,
+};
+use app::telemetry::ble_decoder::decode_ble_frame;
+use app::telemetry::filter_engine::ActiveFilterRules;
+use app::telemetry::frame44::{FrameDecodeError, MqttBleFrame44};
+use app::telemetry::reader::parser::{ReaderBeaconFrame, ReaderDecodeError, parse_reader_hb_code};
+use app::telemetry::reader::registry::{
+    ReaderBeaconKey, ReaderBeaconRegistry, ReaderFilterRules, ReaderUniqueQuery,
+};
+use app::telemetry::registry::{BeaconRegistry, CompactRssi, UniquePageQuery, expand_rssi_ring};
+use app::telemetry::ring_buffer::CircularRingBuffer;
+use app::telemetry::types::{
+    DropReason, EpochSec, GatewayId, GatewayKey, MacAddress, ProtocolKind, RssiDbm, TopicPrefix,
+};
+use secrecy::ExposeSecret;
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+fn frame_with_ad(ad_hex: &str) -> MqttBleFrame44 {
+    let bytes = hex::decode(ad_hex).expect("valid hex fixture");
+    let mut ad = [0u8; 31];
+    let len = bytes.len().min(31);
+    ad[..len].copy_from_slice(&bytes[..len]);
+    MqttBleFrame44 {
+        timestamp: EpochSec(1_765_000_000),
+        mac: MacAddress([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]),
+        pdu_type: 0,
+        rssi: RssiDbm(-61),
+        payload_len: len as u8,
+        ad_payload: ad,
+    }
+}
+
+fn find_field<'a>(
+    decoded: &'a app::telemetry::ble_decoder::DecodedBeacon,
+    key: &str,
+) -> Option<&'a str> {
+    decoded
+        .fields
+        .iter()
+        .find(|f| f.key == key)
+        .map(|f| f.value.as_str())
+}
+
+#[test]
+fn decodes_all_12_official_docs_vectors_plus_raw() {
+    // 1. iBeacon
+    let ibc = decode_ble_frame(&frame_with_ad(
+        "0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C500",
+    ));
+    assert_eq!(ibc.protocol, ProtocolKind::Ibeacon);
+    assert_eq!(
+        find_field(&ibc, "uuid"),
+        Some("FDA50693-A4E2-4FB1-AFCF-C6EB07647825")
+    );
+    assert_eq!(find_field(&ibc, "major"), Some("10001"));
+    assert_eq!(find_field(&ibc, "minor"), Some("19641"));
+    assert_eq!(find_field(&ibc, "ranging"), Some("-59 dBm"));
+
+    // 2. Minew Ext
+    let m_ext = decode_ble_frame(&frame_with_ad(
+        "0201061A16E1FFE2C56DB5DFFB48D2B060D0F5A71096E007D00064C2620000",
+    ));
+    assert_eq!(m_ext.protocol, ProtocolKind::MinewExt);
+    assert_eq!(find_field(&m_ext, "major"), Some("2000"));
+    assert_eq!(find_field(&m_ext, "minor"), Some("100"));
+    assert_eq!(find_field(&m_ext, "battery"), Some("98%"));
+
+    // 3. Minew Info
+    let m_info = decode_ble_frame(&frame_with_ad("0201060D094D696E65775F426561636F6E"));
+    assert_eq!(m_info.protocol, ProtocolKind::MinewInfo);
+    assert_eq!(find_field(&m_info, "name"), Some("Minew_Beacon"));
+
+    // 4. Eddystone-UID
+    let uid = decode_ble_frame(&frame_with_ad(
+        "0201060303AAFE1716AAFE00EEEDD1EBEAC04E5DEF0123A1B2C3D4E5F60000",
+    ));
+    assert_eq!(uid.protocol, ProtocolKind::EddyUid);
+    assert_eq!(find_field(&uid, "namespace"), Some("EDD1EBEAC04E5DEF0123"));
+    assert_eq!(find_field(&uid, "instance"), Some("A1B2C3D4E5F6"));
+    assert_eq!(find_field(&uid, "ranging"), Some("-18 dBm"));
+
+    // 5. Eddystone-URL
+    let url = decode_ble_frame(&frame_with_ad(
+        "0201060303AAFE0F16AAFE10EA036375626561636F6E07",
+    ));
+    assert_eq!(url.protocol, ProtocolKind::EddyUrl);
+    assert_eq!(find_field(&url, "url"), Some("https://cubeacon.com"));
+    assert_eq!(find_field(&url, "ranging"), Some("-22 dBm"));
+
+    // 6. Eddystone-TLM
+    let tlm = decode_ble_frame(&frame_with_ad(
+        "0201060303AAFE1116AAFE20000C870D8000000E0800008C45000000000000",
+    ));
+    assert_eq!(tlm.protocol, ProtocolKind::EddyTlm);
+    assert_eq!(find_field(&tlm, "battery"), Some("3207 mV"));
+    assert_eq!(find_field(&tlm, "temp"), Some("13.5 °C"));
+    assert_eq!(find_field(&tlm, "advCount"), Some("3592"));
+    assert_eq!(find_field(&tlm, "uptime"), Some("00:59:50"));
+
+    // 7. MOKO Alarm (docs.html 0C16 variant + compliant 0F16 variant)
+    let alarm = decode_ble_frame(&frame_with_ad(
+        "0201060C16E0FE20020005C3000014ADF601000A094D4B20427574746F6E00",
+    ));
+    assert_eq!(alarm.protocol, ProtocolKind::MokoAlarm);
+    assert!(alarm.alarm_triggered);
+    assert_eq!(find_field(&alarm, "mode"), Some("Single Press"));
+    assert_eq!(find_field(&alarm, "status"), Some("TRIGGERED"));
+    assert_eq!(find_field(&alarm, "count"), Some("5"));
+    assert_eq!(find_field(&alarm, "name"), Some("MK Button"));
+
+    let alarm_std = decode_ble_frame(&frame_with_ad(
+        "0201060F16E0FE20020005C3000014ADF601000A094D4B20427574746F6E00",
+    ));
+    assert_eq!(alarm_std.protocol, ProtocolKind::MokoAlarm);
+    assert_eq!(find_field(&alarm_std, "name"), Some("MK Button"));
+
+    // 8. MOKO Sensor
+    let sensor = decode_ble_frame(&frame_with_ad(
+        "181600EA0000000A0000000003E800FAC50BB8C3000014ADF6020A00",
+    ));
+    assert_eq!(sensor.protocol, ProtocolKind::MokoSensor);
+    assert_eq!(find_field(&sensor, "temp"), Some("25.0 °C"));
+    assert_eq!(find_field(&sensor, "accel"), Some("X:0 Y:0 Z:1000 mg"));
+    assert_eq!(find_field(&sensor, "battery"), Some("3000 mV (100%)"));
+
+    // 9. MOKO Device
+    let dev = decode_ble_frame(&frame_with_ad(
+        "020106020A001216ABFE40000A0C4D0403DD12B6C5BA6D0020",
+    ));
+    assert_eq!(dev.protocol, ProtocolKind::MokoDevice);
+    assert_eq!(find_field(&dev, "firmware"), Some("BXP-C v2.0"));
+    assert_eq!(find_field(&dev, "battery"), Some("3149 mV"));
+    assert_eq!(find_field(&dev, "light"), Some("Detected"));
+
+    // 10. MOKO iBeacon
+    let m_ibc = decode_ble_frame(&frame_with_ad(
+        "020A001A16ABFE50C50A000102030405060708090A0B0C0D0E0F0001000100",
+    ));
+    assert_eq!(m_ibc.protocol, ProtocolKind::MokoIbeacon);
+    assert_eq!(find_field(&m_ibc, "major"), Some("1"));
+    assert_eq!(find_field(&m_ibc, "minor"), Some("1"));
+    assert_eq!(find_field(&m_ibc, "ranging"), Some("-59 dBm"));
+
+    // 11. MOKO 3-Axis Acc
+    let acc = decode_ble_frame(&frame_with_ad(
+        "020106020A001816ABFE60000A010001FEC0FEC0C3C00C4500DD12B6C5BA6D",
+    ));
+    assert_eq!(acc.protocol, ProtocolKind::MokoAcc);
+    assert_eq!(find_field(&acc, "accel"), Some("X:-20 Y:-20 Z:-964 mg"));
+    assert_eq!(find_field(&acc, "rate"), Some("10Hz"));
+    assert_eq!(find_field(&acc, "battery"), Some("3141 mV"));
+
+    // 12. MOKO Temp & Humidity
+    let th = decode_ble_frame(&frame_with_ad(
+        "020106020A001316ABFE70000A00C801370C2B03D916E3A62095",
+    ));
+    assert_eq!(th.protocol, ProtocolKind::MokoTh);
+    assert_eq!(find_field(&th, "temp"), Some("20.0 °C"));
+    assert_eq!(find_field(&th, "humidity"), Some("31.1%"));
+    assert_eq!(find_field(&th, "battery"), Some("3115 mV"));
+
+    // 13. Raw Fallback
+    let raw = decode_ble_frame(&frame_with_ad("02010603FF1234"));
+    assert_eq!(raw.protocol, ProtocolKind::Raw);
+}
+
+#[test]
+fn rejects_malformed_lengths_and_unsafe_urls() {
+    let mut bad = [0u8; 44];
+    bad[12] = 99;
+    assert_eq!(
+        MqttBleFrame44::parse_single(&bad),
+        Err(FrameDecodeError::MalformedAdLength(99))
+    );
+
+    let xss_name = decode_ble_frame(&frame_with_ad("0F093C7363726970743E613C2F73633E"));
+    assert_eq!(xss_name.protocol, ProtocolKind::MinewInfo);
+    assert_eq!(find_field(&xss_name, "name"), Some("<script>a</sc>"));
+
+    let invalid_scheme_code = decode_ble_frame(&frame_with_ad("0816AAFE1000056A616263"));
+    assert_eq!(invalid_scheme_code.protocol, ProtocolKind::Raw);
+}
+
+#[test]
+fn validates_security_guards() {
+    let prefixes = vec![
+        TopicPrefix::parse("ar").expect("ar"),
+        TopicPrefix::parse("sg").expect("sg"),
+    ];
+    assert!(matches!(
+        demux_mqtt_topic("ar/data/gw-lobby-01", &prefixes),
+        Some(DemuxedTopic::Data { .. })
+    ));
+    assert!(demux_mqtt_topic("$SYS/broker/uptime", &prefixes).is_none());
+    assert!(demux_mqtt_topic("ar/data/+", &prefixes).is_none());
+    assert!(demux_mqtt_topic("ar/#", &prefixes).is_none());
+    assert!(demux_mqtt_topic("evil/data/gw-01", &prefixes).is_none());
+
+    assert!(is_always_blocked_ip(IpAddr::V4(Ipv4Addr::new(
+        169, 254, 169, 254
+    ))));
+    assert!(is_always_blocked_ip(IpAddr::V4(Ipv4Addr::new(
+        100, 64, 0, 1
+    ))));
+    let strict = SsrfPolicy::from_allow_localhost(false);
+    let local_1883 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1883);
+    assert!(validate_socket_addr(&local_1883, &strict).is_err());
+
+    let cbox = CryptoBox::from_app_key("super_secret_test_key_material_32b").expect("key");
+    let enc = cbox.encrypt("mqtt-pass-123").expect("enc");
+    assert_ne!(enc, "mqtt-pass-123");
+    assert_eq!(
+        cbox.decrypt(&enc).expect("dec").expose_secret(),
+        "mqtt-pass-123"
+    );
+
+    let sig = sign_gateway_command("admin", "secret", GatewayCommandKind::Ping, 42);
+    assert_eq!(sig.len(), 64);
+
+    assert_eq!(
+        sanitize_formula_text("=CMD|' /C calc'!A0"),
+        "'=CMD|' /C calc'!A0"
+    );
+    assert_eq!(sanitize_formula_text("CubeaconTag"), "CubeaconTag");
+}
+
+#[test]
+fn evaluates_filter_rules_accurately() {
+    let frame = frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C500");
+    let decoded = decode_ble_frame(&frame);
+    let rules = ActiveFilterRules {
+        rssi_min: -50,
+        ..Default::default()
+    };
+    assert_eq!(
+        rules.evaluate(&frame, &decoded, 1_765_000_010),
+        Err(DropReason::RssiThreshold)
+    );
+}
+
+#[test]
+fn maintains_stable_first_seen_order_and_evicts_after_5_minutes() {
+    let registry = BeaconRegistry::new(128);
+    let prefix = TopicPrefix::parse("ar").expect("ar");
+    let gw_a = GatewayKey::new(
+        prefix.clone(),
+        GatewayId::parse("gw-lobby-01").expect("gw1"),
+    );
+    let gw_b = GatewayKey::new(prefix, GatewayId::parse("gw-dock-04").expect("gw2"));
+
+    let mut frame_a =
+        frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C500");
+    frame_a.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    frame_a.rssi = RssiDbm(-62);
+
+    let mut frame_b = frame_a;
+    frame_b.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame_b.rssi = RssiDbm(-58);
+
+    let mut frame_c = frame_a;
+    frame_c.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x03]);
+    frame_c.rssi = RssiDbm(-64);
+
+    let dec = decode_ble_frame(&frame_a);
+    registry.record_accepted(&gw_b, &frame_a, dec.clone(), 1_000);
+    registry.record_accepted(&gw_a, &frame_a, dec.clone(), 1_500);
+    registry.record_accepted(&gw_a, &frame_b, dec.clone(), 2_000);
+    registry.record_accepted(&gw_a, &frame_c, dec.clone(), 3_000);
+
+    // Later packets arriving out of discovery order must never reorder Unique Beacons or MAC options.
+    frame_c.rssi = RssiDbm(-45);
+    frame_b.rssi = RssiDbm(-51);
+    registry.record_accepted(&gw_a, &frame_c, dec.clone(), 10_000);
+    registry.record_accepted(&gw_a, &frame_b, dec.clone(), 11_000);
+
+    let empty_macs = HashSet::new();
+    let empty_keys = HashSet::new();
+    let (cards, total, _, _) = registry.query_unique_page(UniquePageQuery {
+        scope: None,
+        search: "",
+        page: 1,
+        per_page: 10,
+        expanded_macs: &empty_macs,
+        expanded_frames: &empty_keys,
+        raw_open_keys: &empty_keys,
+        now_ms: 11_500,
+    });
+    assert_eq!(total, 3);
+    let macs: Vec<String> = cards.into_iter().map(|c| c.mac).collect();
+    assert_eq!(
+        macs,
+        vec![
+            "AA:00:00:00:00:01",
+            "AA:00:00:00:00:02",
+            "AA:00:00:00:00:03"
+        ]
+    );
+
+    let opts = registry.list_mac_options(None, "");
+    let opt_macs: Vec<String> = opts.into_iter().map(|(m, _, _)| m).collect();
+    assert_eq!(
+        opt_macs,
+        vec![
+            "AA:00:00:00:00:01",
+            "AA:00:00:00:00:02",
+            "AA:00:00:00:00:03"
+        ]
+    );
+
+    // Deterministic scanner ordering in RSSI series (alphabetical by gateway_key).
+    registry.sample_rssi_tick(4, 12_000);
+    let series = registry.build_rssi_series(frame_a.mac, 10, None, true);
+    assert_eq!(series.curves.len(), 2);
+    assert_eq!(series.curves[0].gateway_key, "ar/gw-dock-04");
+    assert_eq!(series.curves[0].color_index, 0);
+    assert_eq!(series.curves[1].gateway_key, "ar/gw-lobby-01");
+    assert_eq!(series.curves[1].color_index, 1);
+
+    // Keep MAC_B alive at 200s; at t=312s (5m+ since A=1.5s and C=10s) only MAC_B remains.
+    registry.record_accepted(&gw_a, &frame_b, dec, 200_000);
+    let evicted = registry.evict_stale_beacons(312_000, 300_000);
+    assert_eq!(evicted, 2);
+    assert_eq!(registry.unique_count(None), 1);
+    assert!(registry.contains_mac_in_scope(frame_b.mac, None));
+    assert!(!registry.contains_mac_in_scope(frame_a.mac, None));
+    assert!(!registry.contains_mac_in_scope(frame_c.mac, None));
+}
+
+#[test]
+fn formats_fifo_stream_timestamp_with_full_date_and_ms() {
+    let registry = BeaconRegistry::new(32);
+    let prefix = TopicPrefix::parse("ar").expect("ar");
+    let gw = GatewayKey::new(prefix, GatewayId::parse("864140a3").expect("gw"));
+    let mut frame = frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C500");
+    frame.timestamp = EpochSec(1_765_177_500);
+    let dec = decode_ble_frame(&frame);
+    registry.record_accepted(&gw, &frame, dec, 1_765_177_500_347);
+    let fifo = registry.fifo_snapshot(None, "", 10);
+    assert_eq!(fifo.len(), 1);
+    assert_eq!(fifo[0].time_label.len(), 23);
+    assert!(fifo[0].time_label.ends_with(".347"));
+}
+
+#[test]
+fn parses_reader_sample_payload_and_hb_and_routes_topics() {
+    let sample: [u8; 34] = [
+        203, 16, 2, 63, 163, 24, 51, 148, 65, 153, 168, 115, 12, 124, 26, 236, 3, 32, 2, 140, 177,
+        197, 255, 71, 52, 99, 54, 55, 57, 101, 56, 109, 70, 215,
+    ];
+    let parsed = ReaderBeaconFrame::parse(&sample).expect("valid 34B reader frame");
+    assert_eq!(parsed.reader_code.as_str(), "4c679e");
+    assert_eq!(parsed.major, 800);
+    assert_eq!(parsed.minor, 652);
+    assert_eq!(parsed.rssi, -79);
+
+    assert_eq!(
+        ReaderBeaconFrame::parse(&sample[..33]),
+        Err(ReaderDecodeError::PayloadTooShort(33))
+    );
+    let mut bad_code = sample;
+    bad_code[24..30].copy_from_slice(b"      ");
+    assert_eq!(
+        ReaderBeaconFrame::parse(&bad_code),
+        Err(ReaderDecodeError::InvalidReaderCode)
+    );
+
+    assert_eq!(
+        parse_reader_hb_code(b"  4C679E\r\n").expect("hb").as_str(),
+        "4c679e"
+    );
+
+    let prefixes = vec![TopicPrefix::parse("ar").expect("ar")];
+    let policy = ReaderTopicPolicy {
+        enabled: true,
+        data_filters: vec!["rdr/+".to_owned()],
+        hb_topic: "CRHC3048".to_owned(),
+    };
+    assert_eq!(
+        demux_mqtt_topic_with_reader("rdr/wrong_topic_code", &prefixes, &policy),
+        Some(DemuxedTopic::ReaderData)
+    );
+    assert_eq!(
+        demux_mqtt_topic_with_reader("CRHC3048", &prefixes, &policy),
+        Some(DemuxedTopic::ReaderHeartbeat)
+    );
+    assert!(demux_mqtt_topic_with_reader("rdr/a/b", &prefixes, &policy).is_none());
+    assert!(demux_mqtt_topic_with_reader("other/CRHC3048", &prefixes, &policy).is_none());
+
+    let subs = build_subscriptions(&prefixes, &policy);
+    assert!(subs.contains(&String::from("rdr/+")));
+    assert!(subs.contains(&String::from("CRHC3048")));
+
+    let rules = ReaderFilterRules {
+        rssi_min: -80,
+        majors: vec![800],
+        minors: vec![652],
+    };
+    assert!(rules.evaluate(&parsed).is_ok());
+
+    let strict_rssi = ReaderFilterRules {
+        rssi_min: -70,
+        ..Default::default()
+    };
+    assert_eq!(
+        strict_rssi.evaluate(&parsed),
+        Err(DropReason::RssiThreshold)
+    );
+
+    let registry = ReaderBeaconRegistry::new(64);
+    registry.record_accepted(&parsed, 1_765_177_500_123);
+    let mut second_reader = parsed.clone();
+    second_reader.reader_code = "aa1122".into();
+    second_reader.rssi = -64;
+    registry.record_accepted(&second_reader, 1_765_177_501_200);
+
+    let expanded = HashSet::new();
+    let (cards, total, _, _) = registry.query_unique_page(ReaderUniqueQuery {
+        scope: None,
+        search: "800:652",
+        page: 1,
+        per_page: 10,
+        expanded_keys: &expanded,
+        now_ms: 1_765_177_502_000,
+    });
+    assert_eq!(total, 1);
+    assert_eq!(cards[0].major, 800);
+    assert_eq!(cards[0].minor, 652);
+    assert_eq!(cards[0].strongest_reader, "aa1122");
+    assert_eq!(cards[0].extra_readers, 1);
+
+    registry.sample_rssi_tick(4, 1_765_177_502_500);
+    let series = registry.build_rssi_series(
+        ReaderBeaconKey {
+            major: 800,
+            minor: 652,
+        },
+        10,
+        None,
+        true,
+    );
+    assert_eq!(series.curves.len(), 2);
+
+    let mut ring = CircularRingBuffer::new(4);
+    ring.push(CompactRssi::from_option(Some(-65)));
+    ring.push(CompactRssi::from_option(None));
+    ring.push(CompactRssi::from_option(Some(-79)));
+    let pts = expand_rssi_ring(&ring, 10_000, 250);
+    assert_eq!(pts.len(), 3);
+    assert_eq!((pts[0].ts_ms, pts[0].rssi), (9_500, Some(-65)));
+    assert_eq!((pts[1].ts_ms, pts[1].rssi), (9_750, None));
+    assert_eq!((pts[2].ts_ms, pts[2].rssi), (10_000, Some(-79)));
+}

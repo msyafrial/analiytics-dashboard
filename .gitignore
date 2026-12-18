@@ -1,0 +1,10 @@
+/target/
+/node_modules/
+.env
+/storage/database/*.sqlite*
+/storage/database/*.db*
+/storage/certs/*
+!/storage/certs/.gitkeep
+/storage/logs/*
+!/storage/logs/.gitkeep
+

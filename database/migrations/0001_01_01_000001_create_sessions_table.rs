@@ -1,0 +1,2 @@
+laravel::session::table!();
+

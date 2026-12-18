@@ -1,0 +1,99 @@
+# Design System: Cubeacon Multi-Gateway Telemetry & Analytics
+
+## 1. Aesthetic Direction & Principles
+- **Reference Caliber**: Linear, Datadog, Cloudflare Radar, Cisco Meraki Enterprise Operations.
+- **Continuous Stream**: Always-on telemetry surface (`0` Start/Stop buttons, `0` conversational badges).
+- **Neutral Technical Copy**: Concise, objective identifiers only (`All Gateways`, `All Readers`, `Reader`, `FIFO Stream`, `Unique Beacons`, `Unique iBeacons`, `Dropped Data`, `Gateways`, `Readers`, `Raw 44B`, `Filter`, `Reset View`, `Export CSV`, `Export Excel`, `Ping`, `Identify`, `Reboot`, `10s`, `60s`).
+- **One Accent Discipline**: Single primary sky accent (`--accent`) reserved for active states, interactive focus, and live stream indicators; uniform neutral surfaces across KPI cards.
+
+---
+
+## 2. Color Tokens (`oklch` Semantic Architecture)
+
+### Dark Theme (`:root`, Default)
+| Token | Value | Hex Fallback / Role |
+| :--- | :--- | :--- |
+| `--bg-canvas` | `oklch(0.145 0.014 260)` | `#090B10` Application backdrop |
+| `--bg-surface-1` | `oklch(0.180 0.016 258)` | `#0F1219` Primary cards, rail, command bar |
+| `--bg-surface-2` | `oklch(0.215 0.018 256)` | `#151A24` Nested panels, table headers, tabs |
+| `--bg-elevated` | `oklch(0.252 0.020 254)` | `#1C2230` Drawers, popovers, command palette |
+| `--border-hairline` | `oklch(1 0 0 / 0.08)` | `1px` crisp frame divider |
+| `--border-strong` | `oklch(1 0 0 / 0.16)` | Interactive input/button border |
+| `--text-primary` | `oklch(0.955 0.008 250)` | `#F1F5F9` Primary headings & values |
+| `--text-secondary` | `oklch(0.710 0.020 250)` | `#94A3B8` Labels & table captions |
+| `--text-muted` | `oklch(0.550 0.020 250)` | `#64748B` Subtle metadata & timestamps |
+
+### Light Theme (`html[data-theme="light"]`, WCAG AA >= 4.5:1)
+| Token | Value | Hex Fallback / Role |
+| :--- | :--- | :--- |
+| `--bg-canvas` | `oklch(0.980 0.004 250)` | `#F8FAFC` Application backdrop |
+| `--bg-surface-1` | `oklch(1.000 0 0)` | `#FFFFFF` Primary cards, rail, command bar |
+| `--bg-surface-2` | `oklch(0.955 0.008 250)` | `#F1F5F9` Nested panels, table headers |
+| `--bg-elevated` | `oklch(1.000 0 0)` | `#FFFFFF` Drawers & modals with hairline |
+| `--border-hairline` | `oklch(0.220 0.020 255 / 0.10)` | `#E2E8F0` `1px` crisp frame divider |
+| `--border-strong` | `oklch(0.220 0.020 255 / 0.22)` | `#CBD5E1` Interactive border |
+| `--text-primary` | `oklch(0.205 0.028 258)` | `#0F172A` Primary headings & values (>= 14:1 on white) |
+| `--text-secondary` | `oklch(0.440 0.025 255)` | `#475569` Labels & captions (>= 7:1 on white) |
+| `--text-muted` | `oklch(0.520 0.022 252)` | `#64748B` Metadata (>= 4.6:1 on white) |
+
+### Brand, Status & Telemetry Accents
+| Token | Value | Role |
+| :--- | :--- | :--- |
+| `--accent` | `#0EA5E9` | Primary brand interactive accent (Sky 500) |
+| `--accent-soft` | `oklch(0.68 0.15 232 / 0.14)` | Active pill/tab highlight fill |
+| `--accent-text` | `#0284C7` (Light) / `#38BDF8` (Dark) | Contrast-safe accent link/text |
+| `--good` | `#10B981` (Dark) / `#059669` (Light) | Online / Strong RSSI / Accepted |
+| `--warn` | `#F59E0B` (Dark) / `#D97706` (Light) | Stale HB / Medium RSSI |
+| `--bad` | `#F43F5E` (Dark) / `#E11D48` (Light) | Offline / Weak RSSI / Dropped / Alarm |
+| `--proto-apple` | `#38BDF8` | iBeacon micro-dot (`6px`) |
+| `--proto-eddy` | `#34D399` | Eddystone UID/URL/TLM micro-dot (`6px`) |
+| `--proto-moko` | `#A78BFA` | MOKO Smart BXP schemas micro-dot (`6px`) |
+| `--proto-minew` | `#FB923C` | Minew schemas micro-dot (`6px`) |
+| `--proto-raw` | `#94A3B8` | Raw BLE fallback micro-dot (`6px`) |
+
+### Multi-Scanner RSSI Overlay Palette (4 Max Distinct Curves)
+1. Scanner 1 / Primary: `#0EA5E9` (Sky)
+2. Scanner 2: `#10B981` (Emerald)
+3. Scanner 3: `#F59E0B` (Amber)
+4. Scanner 4: `#A855F7` (Violet)
+
+### Theme Default & Transition Suppression
+First visit defaults to **Dark Operations Mode** (`:root`); Light Mode (`html[data-theme="light"]`) activates explicitly via `localStorage.getItem('cb_theme') === 'light'` so enterprise dashboards never flash light on OS-light browsers. Toggle sets `html.theme-switching` for 1 animation frame (`transition: none !important`) to eliminate flash across dense tables and Canvas charts.
+
+### Scrollbar Hygiene & Chart Telemetry Surfaces
+Horizontal flex telemetry strips (`.cmd-status-strip`, `.session-ribbon`, `.rssi-meta-strip`, `.scanner-strip`, `.slot-head`, `.raw-strip`, `.raw-full`, `.drop-filter-strip`, `.tab-bar`, `.uc-head`) suppress native OS scrollbar chrome (`scrollbar-width: none` + `::-webkit-scrollbar { display: none; }`) while preserving touch/wheel horizontal scroll (`overflow-x: auto; flex-wrap: nowrap; flex-shrink: 0;`). Data tables (`.table-scroll`), dropdowns, and drawers use `6px` subtle themed scrollbars (`--border-strong`).
+
+Both HTML5 Canvas 2D charts use Task-Manager grids (6 vertical time columns, fixed right-aligned time slots) and Fritsch-Carlson Monotone Cubic splines with subtle area gradients:
+- **Multi-Scanner RSSI Overlay**: `-10..-100 dBm` grid (major solid `-10/-40/-70/-100`, minor dashed `-25/-55/-85`), uniform `250ms` (`10s`) / `1000ms` (`60s`) server buckets, 60 FPS sub-slot horizontal conveyor glide (`prefers-reduced-motion` pauses glide cleanly), floating hover tooltip (`.chart-tooltip`), deterministic gateway colors, and first-seen beacon ordering with 5-minute (`300s`) stale BLE eviction.
+
+---
+
+## 3. Typography & Tabular Numerics
+- **UI Sans Stack**: `'Geist', 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif`
+- **Telemetry Mono Stack**: `'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace`
+- **Tabular Rule**: `font-variant-numeric: tabular-nums;` mandatory on all KPI values, MAC addresses, RSSI dBm readouts, frame/packet counts, byte offsets, hex payloads, timestamps, and chart axis ticks.
+- **Mobile Input Floor**: All form inputs and search fields render at `font-size: 16px` below `768px` to prevent iOS Safari zoom.
+
+---
+
+## 4. Layout, Concentric Radii & Compact Row Contracts
+- **Navigation Shell**:
+  - `>= 1024px`: Left Rail (`232px`) + sticky `56px` Command Bar.
+  - `768px - 1023px`: `60px` icon rail + wrapping Command Bar controls (`<= 1200px`: 3-col KPI grid, stacked charts).
+  - `< 768px`: Compact Top Bar + 2-col KPI grid + fixed Bottom Navigation Bar (`56px` height, safe-area inset aware).
+- **Concentric Border Radii**:
+  - Panels, cards, modals: `12px` (`--radius-panel`)
+  - Controls, buttons, inputs, tabs: `8px` (`--radius-control`)
+  - Pills, micro-badges, byte cells: `6px` (`--radius-badge`)
+- **Compact Component Row-Count & Table Layout Contracts**:
+  - `Unique Beacons` card headers (`.uc-head`), `.uc-head`/`.slot-head`, `.cmd-status-strip`, `.session-ribbon`, `.scanner-strip`, `.rssi-meta-strip`, `.drop-filter-strip`, and `.raw-strip` (6-segment `Raw 44B`) enforce:
+    `display: flex; flex-wrap: nowrap; overflow-x: auto; flex-shrink: 0;`
+    with `min-width: 0` on ancestors so vertical row wrapping never occurs at any desktop/tablet/mobile width.
+  - `FIFO Stream` table (`.fifo-table`) enforces `table-layout: fixed; min-width: 1080px; width: 100%;` with locked column widths (`196px` Time in `YYYY-MM-DD HH:MM:SS.mmm` local millisecond precision, `132px` Gateway, `154px` MAC Address, `142px` Protocol, `88px` RSSI, `148px` PDU/Len, fluid `Decoded Summary` without `Seq` column) and `39px` uniform row height so column geometry stays completely invariant across real-time stream updates.
+  - `/reader` `FIFO Stream` table (`.reader-fifo-table`) enforces `table-layout: fixed; min-width: 720px; width: 100%;` with locked column widths (`210px` Time, `160px` Reader, `120px` Major, `120px` Minor, fluid `RSSI`) and `39px` uniform row height, displaying iBeacon telemetry keyed by `(major, minor)` from `rdr/+` (`readerCode` parsed from payload bytes `24..30`) and `CRHC3048` heartbeat status.
+  - **Fixed-Height Card Contract**: `.kpi-card` locks `height: 84px`; `.chart-panel` locks `height: 328px` on tablet/desktop; `.inspector-panel` locks `height: 520px` (`480px` `< 768px`) with `.inspector-body` (`flex: 1; min-height: 0`) delegating vertical scroll to `.table-scroll` (with sticky `thead th`) or `.unique-list` while keeping `.pager-bar` pinned; `/brokers` `.brokers-table-card` (`300px`) and `/audit` `.audit-table-card` (`540px`) lock table card heights identically.
+- **UI Cleanliness & Zero-Comment Invariant**:
+  - All `resources/views/**/*.html`, `resources/css/**/*.css`, `resources/ts/**/*.ts`, and `public/build/*` contain zero comments (`<!-- -->`, `{# #}`, `/* */`, line `//`).
+  - Zero `Start Test` / `Stop Test` buttons anywhere in UI; continuous always-on streaming.
+  - Strictly aligned with implemented classes in `resources/css/app.css`.
+

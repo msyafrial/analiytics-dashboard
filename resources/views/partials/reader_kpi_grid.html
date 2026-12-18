@@ -1,0 +1,35 @@
+<div class="kpi-grid">
+  <article class="kpi-card">
+    <span class="kpi-label">Active Readers</span>
+    <strong class="kpi-val mono-num">{{ kpi.active_readers }}<span class="kpi-sub-val"> / {{ kpi.total_readers }}</span></strong>
+  </article>
+  <article class="kpi-card">
+    <span class="kpi-label">Unique iBeacons</span>
+    <strong class="kpi-val mono-num">{{ kpi.unique_beacons|format_num }}</strong>
+  </article>
+  <article class="kpi-card">
+    <span class="kpi-label">Accepted Frames</span>
+    <strong class="kpi-val mono-num tone-good">{{ kpi.accepted_frames|format_num }}</strong>
+  </article>
+  <article class="kpi-card">
+    <span class="kpi-label">Throughput</span>
+    <strong class="kpi-val mono-num">{{ kpi.throughput_pps|format_num }}<span class="kpi-unit"> pps</span></strong>
+  </article>
+  <article class="kpi-card">
+    <span class="kpi-label">Avg RSSI</span>
+    <strong class="kpi-val mono-num">{{ kpi.avg_rssi }}</strong>
+  </article>
+  <article class="kpi-card">
+    <span class="kpi-label">Dropped Frames</span>
+    <strong class="kpi-val mono-num {% if kpi.dropped_frames > 0 %}tone-bad{% endif %}">{{ kpi.dropped_frames|format_num }}</strong>
+  </article>
+</div>
+
+<div class="session-ribbon">
+  <span class="ribbon-item"><span class="ribbon-k">Stream</span><strong class="ribbon-v {% if broker_connected %}tone-good{% else %}tone-warn{% endif %}">{% if broker_connected %}Live{% else %}Reconnecting{% endif %}</strong></span>
+  <span class="ribbon-item"><span class="ribbon-k">Scope</span><strong class="ribbon-v mono-num">{{ active_scope }}</strong></span>
+  <span class="ribbon-item"><span class="ribbon-k">Broker</span><strong class="ribbon-v mono-num">{{ broker_label }}</strong></span>
+  <span class="ribbon-item"><span class="ribbon-k">Peak Rate</span><strong class="ribbon-v mono-num">{{ kpi.peak_pps|format_num }} pps</strong></span>
+  <span class="ribbon-item"><span class="ribbon-k">Uptime</span><strong class="ribbon-v mono-num">{{ kpi.broker_uptime }}</strong></span>
+</div>
+

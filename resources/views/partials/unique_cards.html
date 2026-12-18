@@ -1,0 +1,91 @@
+<div class="unique-list">
+  {% for card in cards %}
+  <article class="uc-card {% if card.card_open %}is-open{% endif %}">
+    <button type="button" class="uc-head" data-act="toggle-mac" data-mac="{{ card.mac }}" aria-expanded="{{ card.card_open }}">
+      <i class="p-dot vendor-{{ card.primary_vendor_class }}"></i>
+      <span class="uc-mac mono-num">{{ card.mac }}</span>
+      <span class="gw-chip mono-num">{{ card.strongest_gateway }}</span>
+      {% if card.extra_scanners > 0 %}
+      <span class="meta-chip mono-num">+{{ card.extra_scanners }}</span>
+      {% endif %}
+      <span class="rssi-meter rssi-{{ card.rssi_tone }}">
+        <span class="rssi-bars bars-{{ card.rssi_bars }}"><i></i><i></i><i></i><i></i></span>
+        <strong class="mono-num">{{ card.rssi }} dBm</strong>
+      </span>
+      <span class="uc-stat mono-num">{{ card.frame_count }} frames</span>
+      <span class="uc-stat mono-num">{{ card.total_packets|format_num }} pkts</span>
+      <span class="uc-ago mono-num">{{ card.last_seen_ago }}</span>
+      <svg class="ico-sm uc-chev"><use href="#i-chev-down"/></svg>
+    </button>
+
+    {% if card.card_open %}
+    <div class="uc-body">
+      <div class="scanner-strip">
+        {% for s in card.sightings %}
+        <div class="scanner-pill {% if s.is_strongest %}is-strongest{% endif %}">
+          <span class="mono-num strong-text">{{ s.gateway_key }}</span>
+          <span class="mono-num rssi-{{ s.rssi_tone }}">{{ s.rssi }} dBm</span>
+          <span class="mono-num dim-text">avg {{ s.avg_rssi }}</span>
+          <span class="mono-num dim-text">{{ s.pkt_count }}p</span>
+          <span class="mono-num dim-text">{{ s.last_seen_ago }}</span>
+        </div>
+        {% endfor %}
+      </div>
+
+      <div class="slots-stack">
+        {% for slot in card.slots %}
+        <section class="slot-box {% if slot.frame_open %}is-open{% endif %}">
+          <button type="button" class="slot-head" data-act="toggle-frame" data-key="{{ slot.raw_key }}" aria-expanded="{{ slot.frame_open }}">
+            <span class="proto-tag">
+              <i class="p-dot vendor-{{ slot.vendor_class }} {% if slot.alarm_triggered %}is-alert{% endif %}"></i>
+              <strong>{{ slot.protocol_label }}</strong>
+            </span>
+            <span class="gw-chip mono-num">{{ slot.gateway_key }}</span>
+            <span class="mono-num rssi-{{ slot.rssi_tone }}">{{ slot.rssi }} dBm</span>
+            <span class="mono-num dim-text">{{ slot.last_seen_ago }}</span>
+            <svg class="ico-sm uc-chev"><use href="#i-chev-down"/></svg>
+          </button>
+
+          {% if slot.frame_open %}
+          <div class="slot-body">
+            <dl class="kv-grid">
+              {% for f in slot.fields %}
+              <div class="kv-item">
+                <dt>{{ f.label }}</dt>
+                <dd class="mono-num">{{ f.value }}</dd>
+              </div>
+              {% endfor %}
+            </dl>
+            <div class="raw-toolbar">
+              <button type="button" class="btn-secondary btn-xs" data-act="toggle-raw" data-key="{{ slot.raw_key }}">
+                {% if slot.raw_open %}Hide Raw 44B{% else %}Raw 44B{% endif %}
+              </button>
+            </div>
+            {% if slot.raw_open and slot.raw_breakdown %}
+              {% set raw = slot.raw_breakdown %}
+              {% include "partials/raw44_drawer.html" %}
+            {% endif %}
+          </div>
+          {% endif %}
+        </section>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+  </article>
+  {% endfor %}
+
+  {% if cards|length == 0 %}
+  <div class="empty-box">No unique beacons matched current scope or filter.</div>
+  {% endif %}
+</div>
+
+<div class="pager-bar">
+  <span class="mono-num dim-text">Showing {{ start_item }}–{{ end_item }} of {{ total_items }}</span>
+  <div class="pager-btns">
+    <button type="button" class="btn-secondary btn-xs" data-act="page" data-page="{{ current_page - 1 }}" {% if current_page <= 1 %}disabled{% endif %}>Prev</button>
+    <span class="mono-num">{{ current_page }} / {{ total_pages }}</span>
+    <button type="button" class="btn-secondary btn-xs" data-act="page" data-page="{{ current_page + 1 }}" {% if current_page >= total_pages %}disabled{% endif %}>Next</button>
+  </div>
+</div>
+

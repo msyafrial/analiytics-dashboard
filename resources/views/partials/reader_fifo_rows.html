@@ -1,0 +1,37 @@
+<div class="table-scroll">
+  <table class="data-table reader-fifo-table">
+    <colgroup>
+      <col class="rdr-col-time">
+      <col class="rdr-col-reader">
+      <col class="rdr-col-major">
+      <col class="rdr-col-minor">
+      <col class="rdr-col-rssi">
+    </colgroup>
+    <thead>
+      <tr>
+        <th>Time</th>
+        <th>Reader</th>
+        <th>Major</th>
+        <th>Minor</th>
+        <th>RSSI</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="mono-num">{{ row.time_label }}</td>
+        <td><span class="gw-chip mono-num">{{ row.reader_code }}</span></td>
+        <td class="mono-num strong-text">{{ row.major }}</td>
+        <td class="mono-num strong-text">{{ row.minor }}</td>
+        <td class="mono-num rssi-{{ row.rssi_tone }}">{{ row.rssi }} dBm</td>
+      </tr>
+      {% endfor %}
+      {% if rows|length == 0 %}
+      <tr>
+        <td colspan="5" class="empty-cell">Waiting for iBeacon frames on subscribed reader topics...</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+

@@ -1,0 +1,165 @@
+{% extends "layouts.app" %}
+
+{% block content %}
+<header class="command-bar">
+  <div class="cmd-left">
+    <h1 class="page-heading">MQTT Broker Connections</h1>
+    <span class="conn-pill {% if broker_connected %}is-on{% else %}is-off{% endif %}">
+      <span class="live-dot"></span>
+      <span class="mono-num">{{ broker_label }}</span>
+    </span>
+  </div>
+  <div class="cmd-right">
+    <button type="button" class="btn-icon" data-act="toggle-theme" aria-label="Toggle Theme" title="Toggle Theme">
+      <svg class="ico theme-ico-dark">
+        <use href="#i-sun" />
+      </svg>
+      <svg class="ico theme-ico-light">
+        <use href="#i-moon" />
+      </svg>
+    </button>
+  </div>
+</header>
+
+<div class="page-stack">
+  <section class="panel-card table-card brokers-table-card">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">Configured Broker Profiles</h2>
+        <p class="panel-desc">Secrets and TLS client private keys are encrypted at rest with AES-256-GCM.</p>
+      </div>
+    </div>
+
+    <div class="table-scroll">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Profile</th>
+            <th>Endpoint</th>
+            <th>Topic Prefixes</th>
+            <th>Auth / TLS</th>
+            <th>Status</th>
+            <th class="text-right">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for b in brokers %}
+          <tr>
+            <td><strong>{{ b.name }}</strong></td>
+            <td class="mono-num">{{ b.scheme }}://{{ b.host }}:{{ b.port }}</td>
+            <td class="mono-num">{{ b.prefixes }}</td>
+            <td>
+              <span class="meta-chip">{% if b.username %}{{ b.username }}{% else %}anonymous{% endif %}</span>
+              {% if b.scheme == "mqtts" %}
+              <span class="meta-chip {% if b.tls_verify %}tone-good{% endif %}">TLS{% if b.has_ca %} + CA{% endif
+                %}</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if b.is_active %}
+              <span class="status-pill is-online">Active</span>
+              {% else %}
+              <span class="status-pill is-idle">Standby</span>
+              {% endif %}
+            </td>
+            <td class="text-right">
+              <div class="row-actions">
+                <button type="button" class="btn-secondary btn-xs" data-act="test-broker" data-id="{{ b.id }}">Test
+                  TCP</button>
+                {% if not b.is_active %}
+                <form method="POST" action="/brokers/{{ b.id }}/activate" class="inline-form">
+                  {{ csrf_field() }}
+                  <button type="submit" class="btn-primary btn-xs">Activate</button>
+                </form>
+                <form method="POST" action="/brokers/{{ b.id }}/delete" class="inline-form">
+                  {{ csrf_field() }}
+                  <button type="submit" class="btn-danger btn-xs" aria-label="Delete">
+                    <svg class="ico-sm">
+                      <use href="#i-trash" />
+                    </svg>
+                  </button>
+                </form>
+                {% endif %}
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel-card">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">Add Broker Profile</h2>
+        <p class="panel-desc">Supports plain MQTT and TLS MQTTS with custom CA and client mTLS keypair.</p>
+      </div>
+    </div>
+
+    <form method="POST" action="/brokers" class="form-grid">
+      {{ csrf_field() }}
+      <div class="field-group">
+        <label for="b_name" class="field-label">Profile Name</label>
+        <input id="b_name" name="name" type="text" required class="text-input" placeholder="Warehouse Prod MQTTS">
+      </div>
+      <div class="field-group">
+        <label for="b_scheme" class="field-label">Protocol</label>
+        <select id="b_scheme" name="scheme" class="text-input">
+          <option value="mqtt">mqtt:// (TCP 1883)</option>
+          <option value="mqtts">mqtts:// (TLS 8883)</option>
+        </select>
+      </div>
+      <div class="field-group">
+        <label for="b_host" class="field-label">Host / IP</label>
+        <input id="b_host" name="host" type="text" required class="text-input mono-num" placeholder="broker.internal">
+      </div>
+      <div class="field-group">
+        <label for="b_port" class="field-label">Port</label>
+        <input id="b_port" name="port" type="number" min="1" max="65535" value="1883" required
+          class="text-input mono-num">
+      </div>
+      <div class="field-group">
+        <label for="b_prefixes" class="field-label">Topic Prefixes (comma-separated)</label>
+        <input id="b_prefixes" name="topic_prefixes" type="text" value="ar,sg" required class="text-input mono-num"
+          placeholder="ar,sg">
+      </div>
+      <div class="field-group">
+        <label for="b_keepalive" class="field-label">Keepalive (sec)</label>
+        <input id="b_keepalive" name="keepalive_sec" type="number" min="5" max="300" value="30"
+          class="text-input mono-num">
+      </div>
+      <div class="field-group">
+        <label for="b_user" class="field-label">Username</label>
+        <input id="b_user" name="username" type="text" class="text-input" autocomplete="off">
+      </div>
+      <div class="field-group">
+        <label for="b_pass" class="field-label">Password</label>
+        <input id="b_pass" name="password" type="password" class="text-input" autocomplete="new-password">
+      </div>
+      <div class="field-group col-span-full">
+        <label class="check-row">
+          <input type="checkbox" name="tls_verify" value="true" checked>
+          <span>Enforce strict X.509 certificate verification for MQTTS</span>
+        </label>
+      </div>
+      <div class="field-group col-span-full">
+        <label for="b_ca" class="field-label">CA Certificate PEM (Optional)</label>
+        <textarea id="b_ca" name="ca_cert_pem" rows="2" class="text-input mono-num"
+          placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+      </div>
+      <div class="field-group">
+        <label for="b_cc" class="field-label">Client mTLS Cert PEM (Optional)</label>
+        <textarea id="b_cc" name="client_cert_pem" rows="2" class="text-input mono-num"></textarea>
+      </div>
+      <div class="field-group">
+        <label for="b_ck" class="field-label">Client mTLS Key PEM (Optional)</label>
+        <textarea id="b_ck" name="client_key_pem" rows="2" class="text-input mono-num"></textarea>
+      </div>
+      <div class="col-span-full form-actions">
+        <button type="submit" class="btn-primary">Save Broker Profile</button>
+      </div>
+    </form>
+  </section>
+</div>
+{% endblock %}

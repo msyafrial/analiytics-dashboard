@@ -1,0 +1,42 @@
+<div class="table-scroll">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Reader Code</th>
+        <th>Status</th>
+        <th>Last HB</th>
+        <th>Last Seen</th>
+        <th>Rate / Peak</th>
+        <th>Accepted / Drops</th>
+        <th>iBeacons</th>
+        <th class="text-right">Controls</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in readers %}
+      <tr>
+        <td class="mono-num strong-text nowrap-cell">{{ r.reader_code }}</td>
+        <td class="nowrap-cell">
+          <span class="status-pill is-{{ r.status }}">{{ r.status|upper }}</span>
+        </td>
+        <td class="mono-num dim-text nowrap-cell">{{ r.last_hb_ago }}</td>
+        <td class="mono-num dim-text nowrap-cell">{{ r.last_seen_ago }}</td>
+        <td class="mono-num nowrap-cell">{{ r.current_pps }} / {{ r.peak_pps }} pps</td>
+        <td class="mono-num nowrap-cell">{{ r.accepted_packets|format_num }} / <span class="{% if r.dropped_packets > 0 %}tone-bad{% endif %}">{{ r.dropped_packets|format_num }}</span></td>
+        <td class="mono-num nowrap-cell">{{ r.active_beacons }}</td>
+        <td class="text-right">
+          <div class="row-actions">
+            <button type="button" class="btn-secondary btn-xs {% if active_scope == r.reader_code %}is-active{% endif %}" data-act="scope-set" data-scope="{{ r.reader_code }}">Focus</button>
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+      {% if readers|length == 0 %}
+      <tr>
+        <td colspan="8" class="empty-cell">No readers discovered on rdr/+ or CRHC3048 yet.</td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+</div>
+

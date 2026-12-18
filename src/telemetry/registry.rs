@@ -1,0 +1,1155 @@
+use crate::telemetry::ble_decoder::DecodedBeacon;
+use crate::telemetry::filter_engine::{AtomicDropCounters, DroppedFrameItem};
+use crate::telemetry::frame44::{MqttBleFrame44, Raw44Breakdown};
+use crate::telemetry::gateway_fleet::format_ago;
+use crate::telemetry::ring_buffer::CircularRingBuffer;
+use crate::telemetry::types::{DropReason, GatewayKey, MacAddress, ProtocolKind};
+use ahash::RandomState;
+use compact_str::CompactString;
+use dashmap::DashMap;
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_FIFO_TAIL: usize = 30;
+const MAX_DROPPED_TAIL: usize = 10;
+const MAX_SLOTS_PER_BEACON: usize = 6;
+const ACTIVE_SCANNER_WINDOW_MS: u64 = 5_000;
+const RSSI_FRESH_HOLD_MS: u64 = 3_000;
+const RSSI_10S_BUCKETS: usize = 41;
+const RSSI_60S_BUCKETS: usize = 61;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct CompactRssi(i8);
+
+impl CompactRssi {
+    pub const NONE: Self = Self(i8::MIN);
+
+    pub fn from_option(val: Option<i8>) -> Self {
+        match val {
+            Some(r) => Self(r.max(i8::MIN + 1)),
+            None => Self::NONE,
+        }
+    }
+
+    pub fn to_option(self) -> Option<i8> {
+        (self.0 != i8::MIN).then_some(self.0)
+    }
+}
+
+pub fn expand_rssi_ring(
+    ring: &CircularRingBuffer<CompactRssi>,
+    last_ts_ms: u64,
+    step_ms: u64,
+) -> Vec<RssiBucketPoint> {
+    let n = ring.len();
+    ring.iter_oldest_first()
+        .enumerate()
+        .map(|(idx, sample)| {
+            let age = (n - 1 - idx) as u64;
+            RssiBucketPoint {
+                ts_ms: last_ts_ms.saturating_sub(age * step_ms),
+                rssi: sample.to_option(),
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RssiBucketPoint {
+    pub ts_ms: u64,
+    pub rssi: Option<i8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GatewaySighting {
+    pub gateway_key: GatewayKey,
+    pub last_rssi: i8,
+    pub min_rssi: i8,
+    pub max_rssi: i8,
+    pub rssi_sum: i64,
+    pub pkt_count: u64,
+    pub last_seen_ms: u64,
+    ema_rssi: f32,
+    acc_250_sum: i32,
+    acc_250_cnt: u16,
+    acc_1s_sum: i32,
+    acc_1s_cnt: u16,
+    last_10s_ms: u64,
+    last_60s_ms: u64,
+    pub rssi_10s: CircularRingBuffer<CompactRssi>,
+    pub rssi_60s: CircularRingBuffer<CompactRssi>,
+}
+
+impl GatewaySighting {
+    fn new(gateway_key: GatewayKey, rssi: i8, now_ms: u64) -> Self {
+        let mut s = Self {
+            gateway_key,
+            last_rssi: rssi,
+            min_rssi: rssi,
+            max_rssi: rssi,
+            rssi_sum: i64::from(rssi),
+            pkt_count: 1,
+            last_seen_ms: now_ms,
+            ema_rssi: f32::from(rssi),
+            acc_250_sum: 0,
+            acc_250_cnt: 0,
+            acc_1s_sum: 0,
+            acc_1s_cnt: 0,
+            last_10s_ms: now_ms,
+            last_60s_ms: now_ms,
+            rssi_10s: CircularRingBuffer::new(RSSI_10S_BUCKETS),
+            rssi_60s: CircularRingBuffer::new(RSSI_60S_BUCKETS),
+        };
+        s.rssi_10s.push(CompactRssi::from_option(Some(rssi)));
+        s.rssi_60s.push(CompactRssi::from_option(Some(rssi)));
+        s
+    }
+
+    fn update(&mut self, rssi: i8, now_ms: u64) {
+        self.last_rssi = rssi;
+        self.min_rssi = self.min_rssi.min(rssi);
+        self.max_rssi = self.max_rssi.max(rssi);
+        self.rssi_sum = self.rssi_sum.saturating_add(i64::from(rssi));
+        self.pkt_count = self.pkt_count.saturating_add(1);
+        self.last_seen_ms = now_ms;
+        self.ema_rssi = 0.55 * f32::from(rssi) + 0.45 * self.ema_rssi;
+        self.acc_250_sum = self.acc_250_sum.saturating_add(i32::from(rssi));
+        self.acc_250_cnt = self.acc_250_cnt.saturating_add(1);
+        self.acc_1s_sum = self.acc_1s_sum.saturating_add(i32::from(rssi));
+        self.acc_1s_cnt = self.acc_1s_cnt.saturating_add(1);
+    }
+
+    fn sample_250ms(&mut self, now_ms: u64) {
+        let rssi = sample_window_slot(
+            &mut self.acc_250_sum,
+            &mut self.acc_250_cnt,
+            &mut self.ema_rssi,
+            self.last_seen_ms,
+            now_ms,
+        );
+        self.last_10s_ms = now_ms;
+        self.rssi_10s.push(CompactRssi::from_option(rssi));
+    }
+
+    fn sample_1s(&mut self, now_ms: u64) {
+        let rssi = sample_window_slot(
+            &mut self.acc_1s_sum,
+            &mut self.acc_1s_cnt,
+            &mut self.ema_rssi,
+            self.last_seen_ms,
+            now_ms,
+        );
+        self.last_60s_ms = now_ms;
+        self.rssi_60s.push(CompactRssi::from_option(rssi));
+    }
+}
+
+pub fn sample_window_slot(
+    acc_sum: &mut i32,
+    acc_cnt: &mut u16,
+    ema_rssi: &mut f32,
+    last_seen_ms: u64,
+    now_ms: u64,
+) -> Option<i8> {
+    if *acc_cnt > 0 {
+        let mean = (*acc_sum as f32) / f32::from(*acc_cnt);
+        *ema_rssi = 0.60 * mean + 0.40 * *ema_rssi;
+        *acc_sum = 0;
+        *acc_cnt = 0;
+        Some(ema_rssi.round().clamp(-100.0, -10.0) as i8)
+    } else if now_ms.saturating_sub(last_seen_ms) <= RSSI_FRESH_HOLD_MS {
+        Some(ema_rssi.round().clamp(-100.0, -10.0) as i8)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BeaconSlotRecord {
+    pub protocol: ProtocolKind,
+    pub gateway_key: GatewayKey,
+    pub rssi: i8,
+    pub last_seen_ms: u64,
+    pub pkt_count: u64,
+    pub frame: MqttBleFrame44,
+    pub decoded: DecodedBeacon,
+}
+
+#[derive(Clone, Debug)]
+pub struct UniqueBeaconEntry {
+    pub discovery_seq: u64,
+    pub mac: MacAddress,
+    pub primary_protocol: ProtocolKind,
+    pub first_seen_ms: u64,
+    pub last_seen_ms: u64,
+    pub total_packets: u64,
+    pub strongest_gateway: GatewayKey,
+    pub best_active_rssi: i8,
+    pub by_gateway: HashMap<GatewayKey, GatewaySighting>,
+    pub slots: Vec<BeaconSlotRecord>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FifoStreamItem {
+    pub seq: u64,
+    pub time_label: String,
+    pub timestamp_ms: u64,
+    pub gateway_key: String,
+    pub mac: String,
+    pub protocol: &'static str,
+    pub protocol_label: &'static str,
+    pub vendor_class: &'static str,
+    pub rssi: i8,
+    pub rssi_bars: u8,
+    pub rssi_tone: &'static str,
+    pub summary: String,
+    pub pdu_label: String,
+    pub payload_len: u8,
+    pub raw_key: String,
+    pub search_blob: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScannerSightingView {
+    pub gateway_key: String,
+    pub rssi: i8,
+    pub rssi_bars: u8,
+    pub rssi_tone: &'static str,
+    pub avg_rssi: i32,
+    pub pkt_count: u64,
+    pub last_seen_ago: String,
+    pub is_strongest: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BeaconSlotView {
+    pub slot_index: usize,
+    pub raw_key: String,
+    pub protocol_code: &'static str,
+    pub protocol_label: &'static str,
+    pub vendor_class: &'static str,
+    pub gateway_key: String,
+    pub rssi: i8,
+    pub rssi_tone: &'static str,
+    pub last_seen_ago: String,
+    pub alarm_triggered: bool,
+    pub fields: Vec<crate::telemetry::ble_decoder::DecodedField>,
+    pub raw_open: bool,
+    pub raw_breakdown: Option<Raw44Breakdown>,
+    pub frame_open: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UniqueBeaconView {
+    pub mac: String,
+    pub strongest_gateway: String,
+    pub extra_scanners: usize,
+    pub rssi: i8,
+    pub rssi_bars: u8,
+    pub rssi_tone: &'static str,
+    pub frame_count: usize,
+    pub total_packets: u64,
+    pub last_seen_ago: String,
+    pub card_open: bool,
+    pub primary_vendor_class: &'static str,
+    pub sightings: Vec<ScannerSightingView>,
+    pub slots: Vec<BeaconSlotView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ScannerRssiCurve {
+    pub gateway_key: String,
+    pub color_index: usize,
+    pub points: Vec<RssiBucketPoint>,
+    pub last_rssi: i8,
+    pub min_rssi: i8,
+    pub max_rssi: i8,
+    pub avg_rssi: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RssiChartSeriesPayload {
+    pub mac: String,
+    pub window_sec: u8,
+    pub step_ms: u32,
+    pub visible_slots: usize,
+    pub last_rssi: Option<i8>,
+    pub min_rssi: Option<i8>,
+    pub max_rssi: Option<i8>,
+    pub avg_rssi: Option<i32>,
+    pub curves: Vec<ScannerRssiCurve>,
+}
+
+pub struct UniquePageQuery<'a> {
+    pub scope: Option<&'a GatewayKey>,
+    pub search: &'a str,
+    pub page: u32,
+    pub per_page: usize,
+    pub expanded_macs: &'a std::collections::HashSet<MacAddress>,
+    pub expanded_frames: &'a std::collections::HashSet<CompactString>,
+    pub raw_open_keys: &'a std::collections::HashSet<CompactString>,
+    pub now_ms: u64,
+}
+
+pub struct BeaconRegistry {
+    entries: DashMap<MacAddress, UniqueBeaconEntry, RandomState>,
+    fifo_tail: Mutex<CircularRingBuffer<FifoStreamItem>>,
+    dropped_tail: Mutex<CircularRingBuffer<DroppedFrameItem>>,
+    latest_frames: DashMap<CompactString, MqttBleFrame44, RandomState>,
+    global_drops: AtomicDropCounters,
+    total_received: AtomicU64,
+    total_accepted: AtomicU64,
+    seq_counter: AtomicU64,
+    next_discovery_seq: AtomicU64,
+    max_unique_devices: usize,
+}
+
+impl BeaconRegistry {
+    pub fn new(max_unique_devices: usize) -> Self {
+        Self {
+            entries: DashMap::with_capacity_and_hasher_and_shard_amount(
+                max_unique_devices.min(8192),
+                RandomState::new(),
+                64,
+            ),
+            fifo_tail: Mutex::new(CircularRingBuffer::new(MAX_FIFO_TAIL)),
+            dropped_tail: Mutex::new(CircularRingBuffer::new(MAX_DROPPED_TAIL)),
+            latest_frames: DashMap::with_capacity_and_hasher(1024, RandomState::new()),
+            global_drops: AtomicDropCounters::default(),
+            total_received: AtomicU64::new(0),
+            total_accepted: AtomicU64::new(0),
+            seq_counter: AtomicU64::new(0),
+            next_discovery_seq: AtomicU64::new(1),
+            max_unique_devices: max_unique_devices.max(32),
+        }
+    }
+
+    pub fn record_received(&self, count: u64) {
+        self.total_received.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn record_accepted(
+        &self,
+        gateway_key: &GatewayKey,
+        frame: &MqttBleFrame44,
+        decoded: DecodedBeacon,
+        now_ms: u64,
+    ) {
+        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        self.total_accepted.fetch_add(1, Ordering::Relaxed);
+
+        let slot_idx = self.upsert_beacon(gateway_key, frame, &decoded, now_ms);
+        let mac_str = frame.mac.to_compact();
+        let raw_key = compact_str::format_compact!("{mac_str}#{slot_idx}");
+        let fifo_raw_key = compact_str::format_compact!("fifo#{mac_str}");
+        self.latest_frames.insert(raw_key.clone(), *frame);
+        self.latest_frames.insert(fifo_raw_key.clone(), *frame);
+
+        let item = build_fifo_item(seq, gateway_key, frame, &decoded, &raw_key, now_ms);
+        self.fifo_tail.lock().push(item);
+    }
+
+    pub fn record_dropped(
+        &self,
+        gateway_key: &GatewayKey,
+        mac: MacAddress,
+        rssi: i8,
+        reason: DropReason,
+        detail: CompactString,
+    ) {
+        self.global_drops.increment(reason);
+        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let item = DroppedFrameItem::new(
+            seq,
+            (crate::telemetry::gateway_fleet::current_epoch_ms() / 1000) as u32,
+            gateway_key.composite(),
+            mac,
+            rssi,
+            reason,
+            detail,
+        );
+        self.dropped_tail.lock().push(item);
+    }
+
+    pub fn record_drop_counter_only(&self, reason: DropReason, count: u64) {
+        self.global_drops.increment_by(reason, count);
+    }
+
+    pub fn delete_beacon(&self, mac: MacAddress) -> bool {
+        self.entries.remove(&mac).is_some()
+    }
+
+    pub fn reset_view_state(&self) {
+        self.entries.clear();
+        self.fifo_tail.lock().clear();
+        self.dropped_tail.lock().clear();
+        self.latest_frames.clear();
+        self.global_drops.reset();
+        self.total_received.store(0, Ordering::Relaxed);
+        self.total_accepted.store(0, Ordering::Relaxed);
+    }
+
+    pub fn get_raw_breakdown(&self, key: &str) -> Option<Raw44Breakdown> {
+        self.latest_frames.get(key).map(|f| f.breakdown())
+    }
+
+    pub fn total_received(&self) -> u64 {
+        self.total_received.load(Ordering::Relaxed)
+    }
+
+    pub fn total_accepted(&self) -> u64 {
+        self.total_accepted.load(Ordering::Relaxed)
+    }
+
+    pub fn global_drop_snapshot(&self) -> [u64; 8] {
+        self.global_drops.snapshot()
+    }
+
+    pub fn unique_count(&self, scope: Option<&GatewayKey>) -> usize {
+        match scope {
+            None => self.entries.len(),
+            Some(gw) => self
+                .entries
+                .iter()
+                .filter(|e| e.by_gateway.contains_key(gw))
+                .count(),
+        }
+    }
+
+    pub fn avg_rssi(&self, scope: Option<&GatewayKey>) -> Option<i32> {
+        let mut sum: i64 = 0;
+        let mut count: i64 = 0;
+        for entry in self.entries.iter() {
+            let rssi = match scope {
+                None => Some(entry.best_active_rssi),
+                Some(gw) => entry.by_gateway.get(gw).map(|s| s.last_rssi),
+            };
+            if let Some(r) = rssi {
+                sum += i64::from(r);
+                count += 1;
+            }
+        }
+        (count > 0).then(|| (sum / count) as i32)
+    }
+
+    pub fn fifo_snapshot(
+        &self,
+        scope: Option<&GatewayKey>,
+        search: &str,
+        limit: usize,
+    ) -> Vec<FifoStreamItem> {
+        let scope_str = scope.map(GatewayKey::composite);
+        let q = search.trim().to_ascii_lowercase();
+        let guard = self.fifo_tail.lock();
+        guard
+            .iter_newest_first()
+            .into_iter()
+            .filter(|item| {
+                let scope_ok = scope_str
+                    .as_ref()
+                    .is_none_or(|s| item.gateway_key == s.as_str());
+                let search_ok = q.is_empty() || item.search_blob.contains(&q);
+                scope_ok && search_ok
+            })
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    pub fn dropped_snapshot(
+        &self,
+        scope: Option<&GatewayKey>,
+        reason_filter: Option<u8>,
+        search: &str,
+        limit: usize,
+    ) -> Vec<DroppedFrameItem> {
+        let scope_str = scope.map(GatewayKey::composite);
+        let q = search.trim().to_ascii_lowercase();
+        let guard = self.dropped_tail.lock();
+        guard
+            .iter_newest_first()
+            .into_iter()
+            .filter(|item| {
+                let scope_ok = scope_str
+                    .as_ref()
+                    .is_none_or(|s| item.gateway_key == s.as_str());
+                let reason_ok = reason_filter.is_none_or(|c| item.reason.code() == c);
+                let search_ok = q.is_empty()
+                    || item.mac.to_ascii_lowercase().contains(&q)
+                    || item.reason_label.to_ascii_lowercase().contains(&q)
+                    || item.gateway_key.to_ascii_lowercase().contains(&q);
+                scope_ok && reason_ok && search_ok
+            })
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    pub fn query_unique_page(
+        &self,
+        q: UniquePageQuery<'_>,
+    ) -> (Vec<UniqueBeaconView>, usize, u32, u32) {
+        let search_q = q.search.trim().to_ascii_lowercase();
+        let mut matching: Vec<UniqueBeaconEntry> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let v = e.value();
+                if let Some(gw) = q.scope
+                    && !v.by_gateway.contains_key(gw)
+                {
+                    return None;
+                }
+                if !search_q.is_empty() && !entry_matches_query(v, &search_q) {
+                    return None;
+                }
+                Some(v.clone())
+            })
+            .collect();
+
+        matching.sort_by_key(|a| a.discovery_seq);
+
+        let total_items = matching.len();
+        let total_pages = total_items.div_ceil(q.per_page).max(1) as u32;
+        let current_page = q.page.clamp(1, total_pages);
+        let start = usize::from(current_page as u16 - 1).saturating_mul(q.per_page);
+        let slice = matching.into_iter().skip(start).take(q.per_page);
+
+        let views = slice
+            .map(|entry| {
+                build_unique_view(
+                    &entry,
+                    q.scope,
+                    q.expanded_macs,
+                    q.expanded_frames,
+                    q.raw_open_keys,
+                    q.now_ms,
+                )
+            })
+            .collect();
+
+        (views, total_items, current_page, total_pages)
+    }
+
+    pub fn list_mac_options(
+        &self,
+        scope: Option<&GatewayKey>,
+        search: &str,
+    ) -> Vec<(String, String, i8)> {
+        let q = search.trim().to_ascii_lowercase();
+        let mut opts: Vec<(u64, String, String, i8)> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let v = e.value();
+                if let Some(gw) = scope
+                    && !v.by_gateway.contains_key(gw)
+                {
+                    return None;
+                }
+                let mac_str = v.mac.to_string();
+                let proto = v.primary_protocol.label().to_owned();
+                if !q.is_empty()
+                    && !mac_str.to_ascii_lowercase().contains(&q)
+                    && !proto.to_ascii_lowercase().contains(&q)
+                {
+                    return None;
+                }
+                let rssi = scope
+                    .and_then(|gw| v.by_gateway.get(gw).map(|s| s.last_rssi))
+                    .unwrap_or(v.best_active_rssi);
+                Some((v.discovery_seq, mac_str, proto, rssi))
+            })
+            .collect();
+        opts.sort_by_key(|a| a.0);
+        opts.into_iter()
+            .take(80)
+            .map(|(_, m, p, r)| (m, p, r))
+            .collect()
+    }
+
+    pub fn contains_mac_in_scope(&self, mac: MacAddress, scope: Option<&GatewayKey>) -> bool {
+        let Some(entry) = self.entries.get(&mac) else {
+            return false;
+        };
+        scope.is_none_or(|gw| entry.by_gateway.contains_key(gw))
+    }
+
+    pub fn first_mac_in_scope(&self, scope: Option<&GatewayKey>) -> Option<MacAddress> {
+        self.entries
+            .iter()
+            .filter_map(|e| {
+                let v = e.value();
+                if let Some(gw) = scope
+                    && !v.by_gateway.contains_key(gw)
+                {
+                    return None;
+                }
+                Some((v.discovery_seq, v.mac))
+            })
+            .min_by_key(|(seq, _)| *seq)
+            .map(|(_, mac)| mac)
+    }
+
+    pub fn sample_rssi_tick(&self, tick_250: u64, now_ms: u64) {
+        let sample_1s = tick_250.is_multiple_of(4);
+        for mut entry in self.entries.iter_mut() {
+            for sighting in entry.by_gateway.values_mut() {
+                sighting.sample_250ms(now_ms);
+                if sample_1s {
+                    sighting.sample_1s(now_ms);
+                }
+            }
+        }
+    }
+
+    pub fn evict_stale_beacons(&self, now_ms: u64, stale_ttl_ms: u64) -> usize {
+        let mut evicted_keys: Vec<(MacAddress, usize)> = Vec::new();
+        self.entries.retain(|mac, entry| {
+            entry
+                .by_gateway
+                .retain(|_, s| now_ms.saturating_sub(s.last_seen_ms) <= stale_ttl_ms);
+            if entry.by_gateway.is_empty()
+                || now_ms.saturating_sub(entry.last_seen_ms) > stale_ttl_ms
+            {
+                evicted_keys.push((*mac, entry.slots.len()));
+                return false;
+            }
+            recompute_strongest_gateway(entry, now_ms);
+            true
+        });
+
+        for (mac, slot_count) in &evicted_keys {
+            let mac_str = mac.to_compact();
+            self.latest_frames
+                .remove(&compact_str::format_compact!("fifo#{mac_str}"));
+            for slot_idx in 0..*slot_count {
+                self.latest_frames
+                    .remove(&compact_str::format_compact!("{mac_str}#{slot_idx}"));
+            }
+        }
+
+        evicted_keys.len()
+    }
+
+    pub fn build_rssi_series(
+        &self,
+        mac: MacAddress,
+        window_sec: u8,
+        scope: Option<&GatewayKey>,
+        overlay_all: bool,
+    ) -> RssiChartSeriesPayload {
+        let is_fast = window_sec <= 10;
+        let step_ms = if is_fast { 250 } else { 1000 };
+        let visible_slots = if is_fast { 40 } else { 60 };
+
+        let Some(entry) = self.entries.get(&mac) else {
+            return RssiChartSeriesPayload {
+                mac: mac.to_string(),
+                window_sec,
+                step_ms,
+                visible_slots,
+                last_rssi: None,
+                min_rssi: None,
+                max_rssi: None,
+                avg_rssi: None,
+                curves: Vec::new(),
+            };
+        };
+
+        let mut sightings: Vec<&GatewaySighting> = entry.by_gateway.values().collect();
+        let mut selected: Vec<&GatewaySighting> = match (overlay_all, scope) {
+            (false, Some(gw)) => sightings
+                .into_iter()
+                .filter(|s| &s.gateway_key == gw)
+                .take(1)
+                .collect(),
+            (false, None) => sightings
+                .into_iter()
+                .filter(|s| s.gateway_key == entry.strongest_gateway)
+                .take(1)
+                .collect(),
+            (true, _) => {
+                sightings.sort_by_key(|a| {
+                    (
+                        std::cmp::Reverse(a.pkt_count),
+                        a.gateway_key.composite().to_owned(),
+                    )
+                });
+                sightings.into_iter().take(4).collect()
+            }
+        };
+        selected.sort_by(|a, b| a.gateway_key.cmp(&b.gateway_key));
+
+        let mut curves = Vec::with_capacity(selected.len());
+        let mut all_min: Option<i8> = None;
+        let mut all_max: Option<i8> = None;
+        let mut all_sum: i64 = 0;
+        let mut all_cnt: i64 = 0;
+        let mut primary_last: Option<i8> = None;
+
+        for (idx, s) in selected.into_iter().enumerate() {
+            let pts: Vec<RssiBucketPoint> = if is_fast {
+                expand_rssi_ring(&s.rssi_10s, s.last_10s_ms, 250)
+            } else {
+                expand_rssi_ring(&s.rssi_60s, s.last_60s_ms, 1000)
+            };
+            let mut win_min: Option<i8> = None;
+            let mut win_max: Option<i8> = None;
+            let mut win_sum: i64 = 0;
+            let mut win_cnt: i64 = 0;
+            let mut last_valid: Option<i8> = None;
+
+            for p in &pts {
+                if let Some(val) = p.rssi {
+                    last_valid = Some(val);
+                    win_min = Some(win_min.map_or(val, |m| m.min(val)));
+                    win_max = Some(win_max.map_or(val, |m| m.max(val)));
+                    win_sum += i64::from(val);
+                    win_cnt += 1;
+                }
+            }
+
+            if primary_last.is_none() {
+                primary_last = Some(last_valid.unwrap_or(s.last_rssi));
+            }
+            if let Some(mn) = win_min {
+                all_min = Some(all_min.map_or(mn, |m| m.min(mn)));
+            }
+            if let Some(mx) = win_max {
+                all_max = Some(all_max.map_or(mx, |m| m.max(mx)));
+            }
+            all_sum += win_sum;
+            all_cnt += win_cnt;
+            let avg = if win_cnt > 0 {
+                (win_sum / win_cnt) as i32
+            } else {
+                i32::from(s.last_rssi)
+            };
+
+            curves.push(ScannerRssiCurve {
+                gateway_key: s.gateway_key.composite().to_string(),
+                color_index: idx,
+                points: pts,
+                last_rssi: last_valid.unwrap_or(s.last_rssi),
+                min_rssi: win_min.unwrap_or(s.min_rssi),
+                max_rssi: win_max.unwrap_or(s.max_rssi),
+                avg_rssi: avg,
+            });
+        }
+
+        RssiChartSeriesPayload {
+            mac: mac.to_string(),
+            window_sec,
+            step_ms,
+            visible_slots,
+            last_rssi: primary_last,
+            min_rssi: all_min,
+            max_rssi: all_max,
+            avg_rssi: (all_cnt > 0).then(|| (all_sum / all_cnt) as i32),
+            curves,
+        }
+    }
+
+    pub fn export_snapshot(&self, scope: Option<&GatewayKey>) -> Vec<UniqueBeaconEntry> {
+        let mut rows: Vec<UniqueBeaconEntry> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let v = e.value();
+                if let Some(gw) = scope
+                    && !v.by_gateway.contains_key(gw)
+                {
+                    return None;
+                }
+                Some(v.clone())
+            })
+            .collect();
+        rows.sort_by_key(|a| a.discovery_seq);
+        rows
+    }
+
+    fn upsert_beacon(
+        &self,
+        gateway_key: &GatewayKey,
+        frame: &MqttBleFrame44,
+        decoded: &DecodedBeacon,
+        now_ms: u64,
+    ) -> usize {
+        if !self.entries.contains_key(&frame.mac) && self.entries.len() >= self.max_unique_devices {
+            self.evict_one_tiered_lru();
+        }
+
+        let mut entry = self.entries.entry(frame.mac).or_insert_with(|| {
+            let discovery_seq = self.next_discovery_seq.fetch_add(1, Ordering::Relaxed);
+            UniqueBeaconEntry {
+                discovery_seq,
+                mac: frame.mac,
+                primary_protocol: decoded.protocol,
+                first_seen_ms: now_ms,
+                last_seen_ms: now_ms,
+                total_packets: 0,
+                strongest_gateway: gateway_key.clone(),
+                best_active_rssi: frame.rssi.0,
+                by_gateway: HashMap::new(),
+                slots: Vec::with_capacity(2),
+            }
+        });
+
+        entry.last_seen_ms = now_ms;
+        entry.total_packets = entry.total_packets.saturating_add(1);
+        if decoded.protocol != ProtocolKind::Raw {
+            entry.primary_protocol = decoded.protocol;
+        }
+
+        match entry.by_gateway.get_mut(gateway_key) {
+            Some(s) => s.update(frame.rssi.0, now_ms),
+            None => {
+                entry.by_gateway.insert(
+                    gateway_key.clone(),
+                    GatewaySighting::new(gateway_key.clone(), frame.rssi.0, now_ms),
+                );
+            }
+        }
+
+        recompute_strongest_gateway(&mut entry, now_ms);
+        upsert_protocol_slot(&mut entry.slots, gateway_key, frame, decoded, now_ms)
+    }
+
+    fn evict_one_tiered_lru(&self) {
+        let mut tier1_victim: Option<(MacAddress, u64)> = None;
+        let mut tier2_victim: Option<(MacAddress, u64)> = None;
+        let mut fallback_victim: Option<(MacAddress, u64)> = None;
+
+        for (checked, entry) in self.entries.iter().enumerate() {
+            let v = entry.value();
+            if v.primary_protocol == ProtocolKind::Raw && v.total_packets <= 1 {
+                update_oldest(&mut tier1_victim, v.mac, v.last_seen_ms);
+            } else if v.primary_protocol == ProtocolKind::Raw {
+                update_oldest(&mut tier2_victim, v.mac, v.last_seen_ms);
+            } else {
+                update_oldest(&mut fallback_victim, v.mac, v.last_seen_ms);
+            }
+            if checked >= 128 && tier1_victim.is_some() {
+                break;
+            }
+        }
+
+        if let Some((mac, _)) = tier1_victim.or(tier2_victim).or(fallback_victim) {
+            self.entries.remove(&mac);
+        }
+    }
+}
+
+fn update_oldest(slot: &mut Option<(MacAddress, u64)>, mac: MacAddress, ts: u64) {
+    if slot.is_none_or(|(_, old_ts)| ts < old_ts) {
+        *slot = Some((mac, ts));
+    }
+}
+
+fn recompute_strongest_gateway(entry: &mut UniqueBeaconEntry, now_ms: u64) {
+    let mut best: Option<(&GatewayKey, i8)> = None;
+    let mut fallback: Option<(&GatewayKey, i8)> = None;
+    for (gw, sighting) in &entry.by_gateway {
+        if now_ms.saturating_sub(sighting.last_seen_ms) <= ACTIVE_SCANNER_WINDOW_MS
+            && best.is_none_or(|(_, r)| sighting.last_rssi > r)
+        {
+            best = Some((gw, sighting.last_rssi));
+        }
+        if fallback.is_none_or(|(_, r)| sighting.last_rssi > r) {
+            fallback = Some((gw, sighting.last_rssi));
+        }
+    }
+    if let Some((gw, rssi)) = best.or(fallback) {
+        entry.strongest_gateway = gw.clone();
+        entry.best_active_rssi = rssi;
+    }
+}
+
+fn upsert_protocol_slot(
+    slots: &mut Vec<BeaconSlotRecord>,
+    gateway_key: &GatewayKey,
+    frame: &MqttBleFrame44,
+    decoded: &DecodedBeacon,
+    now_ms: u64,
+) -> usize {
+    if let Some((idx, existing)) = slots
+        .iter_mut()
+        .enumerate()
+        .find(|(_, s)| s.protocol == decoded.protocol)
+    {
+        existing.gateway_key = gateway_key.clone();
+        existing.rssi = frame.rssi.0;
+        existing.last_seen_ms = now_ms;
+        existing.pkt_count = existing.pkt_count.saturating_add(1);
+        existing.frame = *frame;
+        existing.decoded = decoded.clone();
+        return idx;
+    }
+    if slots.len() >= MAX_SLOTS_PER_BEACON {
+        slots.remove(0);
+    }
+    slots.push(BeaconSlotRecord {
+        protocol: decoded.protocol,
+        gateway_key: gateway_key.clone(),
+        rssi: frame.rssi.0,
+        last_seen_ms: now_ms,
+        pkt_count: 1,
+        frame: *frame,
+        decoded: decoded.clone(),
+    });
+    slots.len() - 1
+}
+
+fn build_fifo_item(
+    seq: u64,
+    gateway_key: &GatewayKey,
+    frame: &MqttBleFrame44,
+    decoded: &DecodedBeacon,
+    raw_key: &CompactString,
+    now_ms: u64,
+) -> FifoStreamItem {
+    let mac = frame.mac.to_string();
+    let gw = gateway_key.composite().to_string();
+    let (timestamp_ms, time_label) = format_epoch_full_ms(frame.timestamp.0, now_ms);
+    let summary = decoded.summary.to_string();
+    let search_blob = format!(
+        "{mac} {gw} {} {} {summary}",
+        decoded.protocol.code(),
+        decoded.protocol_label
+    )
+    .to_ascii_lowercase();
+
+    FifoStreamItem {
+        seq,
+        time_label,
+        timestamp_ms,
+        gateway_key: gw,
+        mac,
+        protocol: decoded.protocol.code(),
+        protocol_label: decoded.protocol_label,
+        vendor_class: decoded.vendor_class,
+        rssi: frame.rssi.0,
+        rssi_bars: rssi_bars(frame.rssi.0),
+        rssi_tone: rssi_tone(frame.rssi.0),
+        summary,
+        pdu_label: frame.pdu_label().to_string(),
+        payload_len: frame.payload_len,
+        raw_key: raw_key.to_string(),
+        search_blob,
+    }
+}
+
+fn build_unique_view(
+    entry: &UniqueBeaconEntry,
+    scope: Option<&GatewayKey>,
+    expanded_macs: &std::collections::HashSet<MacAddress>,
+    expanded_frames: &std::collections::HashSet<CompactString>,
+    raw_open_keys: &std::collections::HashSet<CompactString>,
+    now_ms: u64,
+) -> UniqueBeaconView {
+    let mac_str = entry.mac.to_string();
+    let (primary_gw, display_rssi, scoped_packets) = match scope {
+        Some(gw) => {
+            if let Some(s) = entry.by_gateway.get(gw) {
+                (gw.composite().to_string(), s.last_rssi, s.pkt_count)
+            } else {
+                (
+                    entry.strongest_gateway.composite().to_string(),
+                    entry.best_active_rssi,
+                    entry.total_packets,
+                )
+            }
+        }
+        None => (
+            entry.strongest_gateway.composite().to_string(),
+            entry.best_active_rssi,
+            entry.total_packets,
+        ),
+    };
+
+    let extra_scanners = if scope.is_some() {
+        0
+    } else {
+        entry.by_gateway.len().saturating_sub(1)
+    };
+    let card_open = expanded_macs.contains(&entry.mac);
+
+    let mut sightings: Vec<ScannerSightingView> = if card_open {
+        entry
+            .by_gateway
+            .values()
+            .map(|s| ScannerSightingView {
+                gateway_key: s.gateway_key.composite().to_string(),
+                rssi: s.last_rssi,
+                rssi_bars: rssi_bars(s.last_rssi),
+                rssi_tone: rssi_tone(s.last_rssi),
+                avg_rssi: if s.pkt_count > 0 {
+                    (s.rssi_sum / s.pkt_count as i64) as i32
+                } else {
+                    i32::from(s.last_rssi)
+                },
+                pkt_count: s.pkt_count,
+                last_seen_ago: format_ago(now_ms.saturating_sub(s.last_seen_ms) / 1000),
+                is_strongest: s.gateway_key == entry.strongest_gateway,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    sightings.sort_by(|a, b| a.gateway_key.cmp(&b.gateway_key));
+
+    let slots = entry
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(slot_index, s)| {
+            let raw_key = compact_str::format_compact!("{mac_str}#{slot_index}");
+            let raw_open = raw_open_keys.contains(&raw_key);
+            let frame_open = expanded_frames.contains(&raw_key) || entry.slots.len() == 1;
+            BeaconSlotView {
+                slot_index,
+                raw_key: raw_key.to_string(),
+                protocol_code: s.protocol.code(),
+                protocol_label: s.decoded.protocol_label,
+                vendor_class: s.decoded.vendor_class,
+                gateway_key: s.gateway_key.composite().to_string(),
+                rssi: s.rssi,
+                rssi_tone: rssi_tone(s.rssi),
+                last_seen_ago: format_ago(now_ms.saturating_sub(s.last_seen_ms) / 1000),
+                alarm_triggered: s.decoded.alarm_triggered,
+                fields: if card_open {
+                    s.decoded.fields.clone()
+                } else {
+                    Vec::new()
+                },
+                raw_open,
+                raw_breakdown: if card_open && raw_open {
+                    Some(s.frame.breakdown())
+                } else {
+                    None
+                },
+                frame_open,
+            }
+        })
+        .collect();
+
+    UniqueBeaconView {
+        mac: mac_str,
+        strongest_gateway: primary_gw,
+        extra_scanners,
+        rssi: display_rssi,
+        rssi_bars: rssi_bars(display_rssi),
+        rssi_tone: rssi_tone(display_rssi),
+        frame_count: entry.slots.len(),
+        total_packets: scoped_packets,
+        last_seen_ago: format_ago(now_ms.saturating_sub(entry.last_seen_ms) / 1000),
+        card_open,
+        primary_vendor_class: entry.primary_protocol.vendor_class(),
+        sightings,
+        slots,
+    }
+}
+
+fn entry_matches_query(entry: &UniqueBeaconEntry, q: &str) -> bool {
+    if entry.mac.to_string().to_ascii_lowercase().contains(q)
+        || entry
+            .strongest_gateway
+            .composite()
+            .to_ascii_lowercase()
+            .contains(q)
+    {
+        return true;
+    }
+    if entry
+        .by_gateway
+        .keys()
+        .any(|gw| gw.composite().to_ascii_lowercase().contains(q))
+    {
+        return true;
+    }
+    for slot in &entry.slots {
+        if slot.decoded.protocol.code().contains(q)
+            || slot.decoded.protocol_label.to_ascii_lowercase().contains(q)
+            || slot.decoded.summary.to_ascii_lowercase().contains(q)
+        {
+            return true;
+        }
+        if let (Some(maj), Some(min)) = (slot.decoded.major, slot.decoded.minor) {
+            if q.contains('-') || q.contains(':') || q.contains('/') {
+                let parts: Vec<&str> = q.split(&['-', ':', '/'][..]).collect();
+                if parts.len() >= 2 {
+                    let q_maj = parts[0].trim().parse::<u16>().ok();
+                    let q_min = parts[1].trim().parse::<u16>().ok();
+                    match (q_maj, q_min) {
+                        (Some(a), Some(b)) => return a == maj && b == min,
+                        (Some(a), None) => return a == maj,
+                        (None, Some(b)) => return b == min,
+                        (None, None) => {}
+                    }
+                }
+            } else if let Ok(n) = q.parse::<u16>()
+                && (maj == n || min == n)
+            {
+                return true;
+            }
+        }
+        if slot
+            .decoded
+            .fields
+            .iter()
+            .any(|f| f.value.to_ascii_lowercase().contains(q))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub const fn rssi_bars(rssi: i8) -> u8 {
+    if rssi > -60 {
+        4
+    } else if rssi > -70 {
+        3
+    } else if rssi > -80 {
+        2
+    } else {
+        1
+    }
+}
+
+pub const fn rssi_tone(rssi: i8) -> &'static str {
+    if rssi > -70 {
+        "tone-good"
+    } else if rssi > -82 {
+        "tone-warn"
+    } else {
+        "tone-bad"
+    }
+}
+
+pub fn format_local_ms(resolved_ms: u64) -> String {
+    let secs = (resolved_ms / 1000) as i64;
+    let nanos = ((resolved_ms % 1000) as u32) * 1_000_000;
+    chrono::DateTime::from_timestamp(secs, nanos)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S.%3f")
+                .to_string()
+        })
+        .unwrap_or_else(|| "1970-01-01 00:00:00.000".to_owned())
+}
+
+fn format_epoch_full_ms(epoch_sec: u32, now_ms: u64) -> (u64, String) {
+    let now_sec = (now_ms / 1000) as i64;
+    let resolved_ms = if epoch_sec > 1_000_000_000 && (now_sec - i64::from(epoch_sec)).abs() > 5 {
+        u64::from(epoch_sec) * 1000 + (now_ms % 1000)
+    } else {
+        now_ms
+    };
+    let label = format_local_ms(resolved_ms);
+    (resolved_ms, label)
+}
