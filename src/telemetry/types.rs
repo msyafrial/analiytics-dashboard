@@ -288,6 +288,10 @@ impl ProtocolKind {
             _ => 3,
         }
     }
+
+    pub const fn is_ibeacon(self) -> bool {
+        matches!(self, Self::Ibeacon | Self::MinewExt | Self::MokoIbeacon)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

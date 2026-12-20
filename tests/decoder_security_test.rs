@@ -13,7 +13,9 @@ use app::telemetry::reader::parser::{ReaderBeaconFrame, ReaderDecodeError, parse
 use app::telemetry::reader::registry::{
     ReaderBeaconKey, ReaderBeaconRegistry, ReaderFilterRules, ReaderUniqueQuery,
 };
-use app::telemetry::registry::{BeaconRegistry, CompactRssi, UniquePageQuery, expand_rssi_ring};
+use app::telemetry::registry::{
+    BeaconRegistry, CompactRssi, UniqueIbeaconPageQuery, UniquePageQuery, expand_rssi_ring,
+};
 use app::telemetry::ring_buffer::CircularRingBuffer;
 use app::telemetry::types::{
     DropReason, EpochSec, GatewayId, GatewayKey, MacAddress, ProtocolKind, RssiDbm, TopicPrefix,
@@ -603,4 +605,134 @@ fn decodes_all_minew_beaconplus_v005_frames() {
 
     let truncated_a1 = decode_ble_frame(&frame_with_ad("0201060516E1FFA101"));
     assert_eq!(truncated_a1.protocol, ProtocolKind::Raw);
+
+    let fdf7_raw_bytes: [u8; 44] = hex::decode(
+        "6B2752B44ECF7C83187F00B41D0201061916F7FD01164AA943F04740FF9CB0C7ECF8C0347000000000030000",
+    )
+    .expect("valid fdf7 frame")
+    .try_into()
+    .expect("44 bytes");
+    let fdf7_frame = MqttBleFrame44::parse_single(&fdf7_raw_bytes).expect("parse fdf7");
+    let fdf7_decoded = decode_ble_frame(&fdf7_frame);
+    assert_eq!(fdf7_decoded.protocol, ProtocolKind::Raw);
+
+    let valid_fake_ibc_bytes: [u8; 44] = hex::decode(
+        "6B275394C30000AB70D700C81F0201060303F1FF1716CB10023FA31833944199A8730C7C1AEC032004FDC564",
+    )
+    .expect("valid fake ibeacon frame")
+    .try_into()
+    .expect("44 bytes");
+    let valid_fake_ibc_frame =
+        MqttBleFrame44::parse_single(&valid_fake_ibc_bytes).expect("parse fake ibc");
+    let valid_fake_ibc = decode_ble_frame(&valid_fake_ibc_frame);
+    assert_eq!(valid_fake_ibc.protocol, ProtocolKind::MinewExt);
+    assert_eq!(
+        find_field(&valid_fake_ibc, "uuid"),
+        Some("CB10023F-A318-3394-4199-A8730C7C1AEC")
+    );
+    assert_eq!(find_field(&valid_fake_ibc, "major"), Some("800"));
+    assert_eq!(find_field(&valid_fake_ibc, "minor"), Some("1277"));
+    assert_eq!(find_field(&valid_fake_ibc, "ranging"), Some("-59 dBm"));
+    assert_eq!(find_field(&valid_fake_ibc, "battery"), Some("100%"));
+}
+
+#[test]
+fn deduplicates_unique_ibeacons_and_ignores_non_ibeacons() {
+    let registry = BeaconRegistry::new(64);
+    let gw_a = GatewayKey::new(
+        TopicPrefix::parse("ar").expect("ar"),
+        GatewayId::parse("gw-01").expect("gw-01"),
+    );
+    let gw_b = GatewayKey::new(
+        TopicPrefix::parse("ar").expect("ar"),
+        GatewayId::parse("gw-02").expect("gw-02"),
+    );
+
+    let fake_ibc_raw: [u8; 44] = hex::decode(
+        "6B275394C30000AB70D700C81F0201060303F1FF1716CB10023FA31833944199A8730C7C1AEC032004FDC564",
+    )
+    .expect("hex")
+    .try_into()
+    .expect("44b");
+    let fake_ibc_frame = MqttBleFrame44::parse_single(&fake_ibc_raw).expect("parse");
+    registry.record_accepted(
+        &gw_a,
+        &fake_ibc_frame,
+        decode_ble_frame(&fake_ibc_frame),
+        1_000,
+    );
+
+    let mut apple_same_ids =
+        frame_with_ad("0201061AFF4C000215CB10023FA31833944199A8730C7C1AEC032004FDC5");
+    apple_same_ids.mac = MacAddress([0xC3, 0x00, 0x00, 0xAB, 0x70, 0xD7]);
+    apple_same_ids.rssi = RssiDbm(-52);
+    registry.record_accepted(
+        &gw_b,
+        &apple_same_ids,
+        decode_ble_frame(&apple_same_ids),
+        1_500,
+    );
+
+    let mut second_ibc =
+        frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C5");
+    second_ibc.mac = MacAddress([0xAA, 0x11, 0x22, 0x33, 0x44, 0x01]);
+    registry.record_accepted(&gw_a, &second_ibc, decode_ble_frame(&second_ibc), 1_600);
+
+    let fdf7_raw: [u8; 44] = hex::decode(
+        "6B2752B44ECF7C83187F00B41D0201061916F7FD01164AA943F04740FF9CB0C7ECF8C0347000000000030000",
+    )
+    .expect("hex")
+    .try_into()
+    .expect("44b");
+    let fdf7_frame = MqttBleFrame44::parse_single(&fdf7_raw).expect("parse");
+    registry.record_accepted(&gw_a, &fdf7_frame, decode_ble_frame(&fdf7_frame), 1_700);
+
+    let ht_frame = frame_with_ad("0201060303E1FF1016E1FFA1016419734864009078563412");
+    registry.record_accepted(&gw_a, &ht_frame, decode_ble_frame(&ht_frame), 1_800);
+
+    let mut expanded = HashSet::new();
+    expanded.insert("CB10023F-A318-3394-4199-A8730C7C1AEC:800:1277".into());
+    let raw_open = HashSet::new();
+
+    let (cards, total, page, total_pages) =
+        registry.query_unique_ibeacon_page(UniqueIbeaconPageQuery {
+            scope: None,
+            search: "",
+            page: 1,
+            per_page: 10,
+            expanded_keys: &expanded,
+            raw_open_keys: &raw_open,
+            now_ms: 2_000,
+        });
+    assert_eq!((total, page, total_pages), (2, 1, 1));
+    assert_eq!(cards[0].major, 800);
+    assert_eq!(cards[0].minor, 1277);
+    assert_eq!(cards[0].battery, "100%");
+    assert_eq!(cards[0].ranging, "-59 dBm");
+    assert_eq!(cards[0].extra_scanners, 1);
+    assert!(cards[0].card_open);
+    assert_eq!(cards[0].sightings.len(), 2);
+
+    let (filtered, f_total, _, _) = registry.query_unique_ibeacon_page(UniqueIbeaconPageQuery {
+        scope: None,
+        search: "800:1277",
+        page: 1,
+        per_page: 10,
+        expanded_keys: &expanded,
+        raw_open_keys: &raw_open,
+        now_ms: 2_000,
+    });
+    assert_eq!(f_total, 1);
+    assert_eq!(filtered[0].uuid, "CB10023F-A318-3394-4199-A8730C7C1AEC");
+
+    let (_, gw_b_total, _, _) = registry.query_unique_ibeacon_page(UniqueIbeaconPageQuery {
+        scope: Some(&gw_b),
+        search: "",
+        page: 1,
+        per_page: 10,
+        expanded_keys: &expanded,
+        raw_open_keys: &raw_open,
+        now_ms: 2_000,
+    });
+    assert_eq!(gw_b_total, 1);
 }

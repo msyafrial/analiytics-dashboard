@@ -1,6 +1,8 @@
 use crate::telemetry::aggregator::{PerfPoint, TelemetryAggregator};
 use crate::telemetry::gateway_fleet::{GatewayFleet, current_epoch_ms};
-use crate::telemetry::registry::{BeaconRegistry, RssiChartSeriesPayload, UniquePageQuery};
+use crate::telemetry::registry::{
+    BeaconRegistry, RssiChartSeriesPayload, UniqueIbeaconPageQuery, UniquePageQuery,
+};
 use crate::telemetry::supervisor::MqttSupervisor;
 use crate::telemetry::types::{DropReason, GatewayId, GatewayKey, MacAddress, TopicPrefix};
 use ahash::RandomState;
@@ -15,6 +17,7 @@ use std::path::Path;
 pub enum InspectorTab {
     Fifo,
     Unique,
+    Ibeacon,
     Dropped,
     Gateways,
 }
@@ -24,6 +27,7 @@ impl InspectorTab {
         match self {
             Self::Fifo => "fifo",
             Self::Unique => "unique",
+            Self::Ibeacon => "ibeacon",
             Self::Dropped => "dropped",
             Self::Gateways => "gateways",
         }
@@ -38,6 +42,7 @@ pub struct ViewportSubscription {
     pub unique_page: u32,
     pub drop_reason_filter: Option<u8>,
     pub expanded_macs: HashSet<MacAddress>,
+    pub expanded_ibeacons: HashSet<CompactString>,
     pub expanded_frames: HashSet<CompactString>,
     pub raw_open_keys: HashSet<CompactString>,
     pub rssi_mac: Option<MacAddress>,
@@ -57,6 +62,7 @@ impl ViewportSubscription {
             unique_page: 1,
             drop_reason_filter: None,
             expanded_macs: HashSet::new(),
+            expanded_ibeacons: HashSet::new(),
             expanded_frames: HashSet::new(),
             raw_open_keys: HashSet::new(),
             rssi_mac: None,
@@ -87,6 +93,9 @@ impl ViewportSubscription {
             self.rssi_user_cleared = false;
         }
         if let Some(tab) = intent.active_tab {
+            if self.active_tab != tab {
+                self.unique_page = 1;
+            }
             self.active_tab = tab;
         }
         if let Some(q) = intent.search_query {
@@ -104,6 +113,12 @@ impl ViewportSubscription {
             && !self.expanded_macs.remove(&mac)
         {
             self.expanded_macs.insert(mac);
+        }
+        if let Some(beacon_key) = intent.toggle_ibeacon {
+            let k = CompactString::from(beacon_key);
+            if !self.expanded_ibeacons.remove(&k) {
+                self.expanded_ibeacons.insert(k);
+            }
         }
         if let Some(frame_key) = intent.toggle_frame {
             let k = CompactString::from(frame_key);
@@ -146,6 +161,7 @@ pub struct ViewportIntent {
     pub unique_page: Option<u32>,
     pub drop_reason_filter: Option<i16>,
     pub toggle_mac: Option<String>,
+    pub toggle_ibeacon: Option<String>,
     pub toggle_frame: Option<String>,
     pub toggle_raw: Option<String>,
     pub rssi_mac: Option<String>,
@@ -180,7 +196,7 @@ pub struct SsrPartialEngine {
 impl SsrPartialEngine {
     pub fn new(views_dir: impl AsRef<Path>) -> Self {
         let mut env = Environment::new();
-        let embedded_partials: [(&str, &str); 10] = [
+        let embedded_partials: [(&str, &str); 11] = [
             (
                 "partials/analytics_strip.html",
                 include_str!("../../resources/views/partials/analytics_strip.html"),
@@ -220,6 +236,10 @@ impl SsrPartialEngine {
             (
                 "partials/unique_cards.html",
                 include_str!("../../resources/views/partials/unique_cards.html"),
+            ),
+            (
+                "partials/unique_ibeacons.html",
+                include_str!("../../resources/views/partials/unique_ibeacons.html"),
             ),
         ];
         for (name, src) in embedded_partials {
@@ -419,6 +439,35 @@ impl SsrPartialEngine {
                 let end_item = (start_item + cards.len().saturating_sub(1)).min(total_items);
                 self.render_tpl(
                     "partials/unique_cards.html",
+                    minijinja::context! {
+                        cards => &cards,
+                        total_items => total_items,
+                        current_page => current_page,
+                        total_pages => total_pages,
+                        start_item => start_item,
+                        end_item => end_item,
+                    },
+                )
+            }
+            InspectorTab::Ibeacon => {
+                let (cards, total_items, current_page, total_pages) = registry
+                    .query_unique_ibeacon_page(UniqueIbeaconPageQuery {
+                        scope: scope_ref,
+                        search,
+                        page: sub.unique_page,
+                        per_page: 10,
+                        expanded_keys: &sub.expanded_ibeacons,
+                        raw_open_keys: &sub.raw_open_keys,
+                        now_ms,
+                    });
+                let start_item = if total_items == 0 {
+                    0
+                } else {
+                    usize::from(current_page as u16 - 1) * 10 + 1
+                };
+                let end_item = (start_item + cards.len().saturating_sub(1)).min(total_items);
+                self.render_tpl(
+                    "partials/unique_ibeacons.html",
                     minijinja::context! {
                         cards => &cards,
                         total_items => total_items,

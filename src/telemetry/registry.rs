@@ -271,6 +271,32 @@ pub struct UniqueBeaconView {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct UniqueIbeaconCardView {
+    pub ibeacon_key: String,
+    pub uuid: String,
+    pub major: u16,
+    pub minor: u16,
+    pub mac: String,
+    pub protocol_label: &'static str,
+    pub vendor_class: &'static str,
+    pub battery: String,
+    pub ranging: String,
+    pub strongest_gateway: String,
+    pub extra_scanners: usize,
+    pub rssi: i8,
+    pub rssi_bars: u8,
+    pub rssi_tone: &'static str,
+    pub rate_ppm: u32,
+    pub rate_label: String,
+    pub last_seen_ago: String,
+    pub card_open: bool,
+    pub sightings: Vec<ScannerSightingView>,
+    pub raw_key: String,
+    pub raw_open: bool,
+    pub raw_breakdown: Option<Raw44Breakdown>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct ScannerRssiCurve {
     pub gateway_key: String,
     pub color_index: usize,
@@ -301,6 +327,16 @@ pub struct UniquePageQuery<'a> {
     pub per_page: usize,
     pub expanded_macs: &'a std::collections::HashSet<MacAddress>,
     pub expanded_frames: &'a std::collections::HashSet<CompactString>,
+    pub raw_open_keys: &'a std::collections::HashSet<CompactString>,
+    pub now_ms: u64,
+}
+
+pub struct UniqueIbeaconPageQuery<'a> {
+    pub scope: Option<&'a GatewayKey>,
+    pub search: &'a str,
+    pub page: u32,
+    pub per_page: usize,
+    pub expanded_keys: &'a std::collections::HashSet<CompactString>,
     pub raw_open_keys: &'a std::collections::HashSet<CompactString>,
     pub now_ms: u64,
 }
@@ -649,6 +685,131 @@ impl BeaconRegistry {
                     q.raw_open_keys,
                     q.now_ms,
                 )
+            })
+            .collect();
+
+        (views, total_items, current_page, total_pages)
+    }
+
+    pub fn query_unique_ibeacon_page(
+        &self,
+        q: UniqueIbeaconPageQuery<'_>,
+    ) -> (Vec<UniqueIbeaconCardView>, usize, u32, u32) {
+        let search_q = q.search.trim().to_ascii_lowercase();
+        let mut grouped: HashMap<CompactString, UniqueIbeaconAcc> = HashMap::new();
+
+        for entry_ref in &self.entries {
+            let entry = entry_ref.value();
+            if let Some(gw) = q.scope
+                && !entry.by_gateway.contains_key(gw)
+            {
+                continue;
+            }
+            for (slot_idx, slot) in entry.slots.iter().enumerate() {
+                if !slot.protocol.is_ibeacon() {
+                    continue;
+                }
+                let (Some(uuid), Some(major), Some(minor)) = (
+                    slot.decoded.uuid.as_deref(),
+                    slot.decoded.major,
+                    slot.decoded.minor,
+                ) else {
+                    continue;
+                };
+                let key = compact_str::format_compact!("{uuid}:{major}:{minor}");
+                let ranging = slot_field_value(&slot.decoded, "ranging");
+                let battery = slot_field_value(&slot.decoded, "battery");
+                let raw_key = compact_str::format_compact!("{}#{slot_idx}", entry.mac.to_compact());
+                let acc = grouped
+                    .entry(key.clone())
+                    .or_insert_with(|| UniqueIbeaconAcc {
+                        discovery_seq: entry.discovery_seq,
+                        ibeacon_key: key,
+                        uuid: uuid.to_owned(),
+                        major,
+                        minor,
+                        mac: entry.mac,
+                        protocol: slot.protocol,
+                        battery: String::from("-"),
+                        ranging: String::from("-"),
+                        strongest_gateway: entry.strongest_gateway.clone(),
+                        best_active_rssi: entry.best_active_rssi,
+                        last_seen_ms: entry.last_seen_ms,
+                        slot_last_seen_ms: 0,
+                        raw_key: raw_key.clone(),
+                        best_frame: slot.frame,
+                        by_gateway: HashMap::new(),
+                    });
+
+                acc.discovery_seq = acc.discovery_seq.min(entry.discovery_seq);
+                if entry.last_seen_ms >= acc.last_seen_ms {
+                    acc.last_seen_ms = entry.last_seen_ms;
+                }
+                if slot.last_seen_ms >= acc.slot_last_seen_ms {
+                    acc.slot_last_seen_ms = slot.last_seen_ms;
+                    acc.mac = entry.mac;
+                    acc.raw_key = raw_key;
+                    acc.best_frame = slot.frame;
+                    if acc.battery == "-" || battery != "-" {
+                        acc.protocol = slot.protocol;
+                    }
+                }
+                if battery != "-" {
+                    acc.battery = battery;
+                    acc.protocol = slot.protocol;
+                }
+                if acc.ranging == "-"
+                    || (ranging != "-" && slot.last_seen_ms >= acc.slot_last_seen_ms)
+                {
+                    acc.ranging = ranging;
+                }
+                for (gw, s) in &entry.by_gateway {
+                    let s_ppm = s.rolling_rate.rate_ppm(q.now_ms);
+                    acc.by_gateway
+                        .entry(gw.clone())
+                        .and_modify(|m| {
+                            m.last_rssi = m.last_rssi.max(s.last_rssi);
+                            m.min_rssi = m.min_rssi.min(s.min_rssi);
+                            m.max_rssi = m.max_rssi.max(s.max_rssi);
+                            m.rssi_sum = m.rssi_sum.saturating_add(s.rssi_sum);
+                            m.pkt_count = m.pkt_count.saturating_add(s.pkt_count);
+                            m.rate_ppm = m.rate_ppm.saturating_add(s_ppm);
+                            m.last_seen_ms = m.last_seen_ms.max(s.last_seen_ms);
+                        })
+                        .or_insert_with(|| MergedIbeaconSighting {
+                            last_rssi: s.last_rssi,
+                            min_rssi: s.min_rssi,
+                            max_rssi: s.max_rssi,
+                            rssi_sum: s.rssi_sum,
+                            pkt_count: s.pkt_count,
+                            rate_ppm: s_ppm,
+                            last_seen_ms: s.last_seen_ms,
+                        });
+                }
+            }
+        }
+
+        let mut matching: Vec<UniqueIbeaconAcc> = grouped
+            .into_values()
+            .map(|mut acc| {
+                recompute_acc_strongest(&mut acc, q.now_ms);
+                acc
+            })
+            .filter(|acc| search_q.is_empty() || ibeacon_acc_matches(acc, &search_q))
+            .collect();
+
+        matching.sort_by_key(|a| a.discovery_seq);
+
+        let total_items = matching.len();
+        let total_pages = total_items.div_ceil(q.per_page).max(1) as u32;
+        let current_page = q.page.clamp(1, total_pages);
+        let start = usize::from(current_page as u16 - 1).saturating_mul(q.per_page);
+        let views = matching
+            .into_iter()
+            .skip(start)
+            .take(q.per_page)
+            .map(|acc| {
+                build_unique_ibeacon_view(&acc, q.scope, q.expanded_keys, q.raw_open_keys, q.now_ms)
             })
             .collect();
 
@@ -1295,4 +1456,186 @@ fn format_epoch_full_ms(epoch_sec: u32, now_ms: u64) -> (u64, String) {
     };
     let label = format_local_ms(resolved_ms);
     (resolved_ms, label)
+}
+
+struct MergedIbeaconSighting {
+    last_rssi: i8,
+    min_rssi: i8,
+    max_rssi: i8,
+    rssi_sum: i64,
+    pkt_count: u64,
+    rate_ppm: u32,
+    last_seen_ms: u64,
+}
+
+struct UniqueIbeaconAcc {
+    discovery_seq: u64,
+    ibeacon_key: CompactString,
+    uuid: String,
+    major: u16,
+    minor: u16,
+    mac: MacAddress,
+    protocol: ProtocolKind,
+    battery: String,
+    ranging: String,
+    strongest_gateway: GatewayKey,
+    best_active_rssi: i8,
+    last_seen_ms: u64,
+    slot_last_seen_ms: u64,
+    raw_key: CompactString,
+    best_frame: MqttBleFrame44,
+    by_gateway: HashMap<GatewayKey, MergedIbeaconSighting>,
+}
+
+fn slot_field_value(decoded: &DecodedBeacon, key: &str) -> String {
+    decoded
+        .fields
+        .iter()
+        .find(|f| f.key == key)
+        .map(|f| f.value.to_string())
+        .unwrap_or_else(|| String::from("-"))
+}
+
+fn recompute_acc_strongest(acc: &mut UniqueIbeaconAcc, now_ms: u64) {
+    let mut best: Option<(&GatewayKey, i8)> = None;
+    let mut fallback: Option<(&GatewayKey, i8)> = None;
+    for (gw, s) in &acc.by_gateway {
+        if now_ms.saturating_sub(s.last_seen_ms) <= ACTIVE_SCANNER_WINDOW_MS
+            && best.is_none_or(|(_, r)| s.last_rssi > r)
+        {
+            best = Some((gw, s.last_rssi));
+        }
+        if fallback.is_none_or(|(_, r)| s.last_rssi > r) {
+            fallback = Some((gw, s.last_rssi));
+        }
+    }
+    if let Some((gw, rssi)) = best.or(fallback) {
+        acc.strongest_gateway = gw.clone();
+        acc.best_active_rssi = rssi;
+    }
+}
+
+fn ibeacon_acc_matches(acc: &UniqueIbeaconAcc, q: &str) -> bool {
+    if acc.uuid.to_ascii_lowercase().contains(q)
+        || acc.mac.to_string().to_ascii_lowercase().contains(q)
+        || acc.protocol.label().to_ascii_lowercase().contains(q)
+        || acc.protocol.code().contains(q)
+        || acc
+            .strongest_gateway
+            .composite()
+            .to_ascii_lowercase()
+            .contains(q)
+        || acc
+            .by_gateway
+            .keys()
+            .any(|gw| gw.composite().to_ascii_lowercase().contains(q))
+    {
+        return true;
+    }
+    if q.contains('-') || q.contains(':') || q.contains('/') {
+        let parts: Vec<&str> = q.split(&['-', ':', '/'][..]).collect();
+        if parts.len() >= 2 {
+            match (
+                parts[0].trim().parse::<u16>().ok(),
+                parts[1].trim().parse::<u16>().ok(),
+            ) {
+                (Some(a), Some(b)) => return a == acc.major && b == acc.minor,
+                (Some(a), None) => return a == acc.major,
+                (None, Some(b)) => return b == acc.minor,
+                (None, None) => {}
+            }
+        }
+    } else if let Ok(n) = q.parse::<u16>()
+        && (acc.major == n || acc.minor == n)
+    {
+        return true;
+    }
+    false
+}
+
+fn build_unique_ibeacon_view(
+    acc: &UniqueIbeaconAcc,
+    scope: Option<&GatewayKey>,
+    expanded_keys: &std::collections::HashSet<CompactString>,
+    raw_open_keys: &std::collections::HashSet<CompactString>,
+    now_ms: u64,
+) -> UniqueIbeaconCardView {
+    let total_rate: u32 = acc
+        .by_gateway
+        .values()
+        .fold(0u32, |sum, s| sum.saturating_add(s.rate_ppm));
+    let (primary_gw, display_rssi, rate_ppm) = match scope {
+        Some(gw) => match acc.by_gateway.get(gw) {
+            Some(s) => (gw.composite().to_string(), s.last_rssi, s.rate_ppm),
+            None => (
+                acc.strongest_gateway.composite().to_string(),
+                acc.best_active_rssi,
+                total_rate,
+            ),
+        },
+        None => (
+            acc.strongest_gateway.composite().to_string(),
+            acc.best_active_rssi,
+            total_rate,
+        ),
+    };
+    let extra_scanners = if scope.is_some() {
+        0
+    } else {
+        acc.by_gateway.len().saturating_sub(1)
+    };
+    let card_open = expanded_keys.contains(&acc.ibeacon_key);
+    let raw_open = card_open && raw_open_keys.contains(&acc.raw_key);
+    let mut sightings: Vec<ScannerSightingView> = if card_open {
+        acc.by_gateway
+            .iter()
+            .map(|(gw, s)| ScannerSightingView {
+                gateway_key: gw.composite().to_string(),
+                rssi: s.last_rssi,
+                rssi_bars: rssi_bars(s.last_rssi),
+                rssi_tone: rssi_tone(s.last_rssi),
+                avg_rssi: if s.pkt_count > 0 {
+                    (s.rssi_sum / s.pkt_count as i64) as i32
+                } else {
+                    i32::from(s.last_rssi)
+                },
+                rate_ppm: s.rate_ppm,
+                rate_label: format_rate_ppm(s.rate_ppm),
+                last_seen_ago: format_ago(now_ms.saturating_sub(s.last_seen_ms) / 1000),
+                is_strongest: *gw == acc.strongest_gateway,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    sightings.sort_by(|a, b| a.gateway_key.cmp(&b.gateway_key));
+
+    UniqueIbeaconCardView {
+        ibeacon_key: acc.ibeacon_key.to_string(),
+        uuid: acc.uuid.clone(),
+        major: acc.major,
+        minor: acc.minor,
+        mac: acc.mac.to_string(),
+        protocol_label: acc.protocol.label(),
+        vendor_class: acc.protocol.vendor_class(),
+        battery: acc.battery.clone(),
+        ranging: acc.ranging.clone(),
+        strongest_gateway: primary_gw,
+        extra_scanners,
+        rssi: display_rssi,
+        rssi_bars: rssi_bars(display_rssi),
+        rssi_tone: rssi_tone(display_rssi),
+        rate_ppm,
+        rate_label: format_rate_ppm(rate_ppm),
+        last_seen_ago: format_ago(now_ms.saturating_sub(acc.last_seen_ms) / 1000),
+        card_open,
+        sightings,
+        raw_key: acc.raw_key.to_string(),
+        raw_open,
+        raw_breakdown: if raw_open {
+            Some(acc.best_frame.breakdown())
+        } else {
+            None
+        },
+    }
 }

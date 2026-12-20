@@ -149,6 +149,11 @@ const TRACKED_UI_FILES: &[(&str, &str, &str)] = &[
         include_str!("../resources/views/partials/unique_cards.html"),
     ),
     (
+        "resources/views/partials/unique_ibeacons.html",
+        "html",
+        include_str!("../resources/views/partials/unique_ibeacons.html"),
+    ),
+    (
         "resources/views/reader/index.html",
         "html",
         include_str!("../resources/views/reader/index.html"),

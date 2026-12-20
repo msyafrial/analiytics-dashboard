@@ -36,6 +36,15 @@ export function setupCommandPalette(
           hint: 'Inspector',
           run: () => switchTabFromPalette(client, 'unique'),
         },
+        ...(isReader
+          ? []
+          : [
+              {
+                label: 'Tab: Unique iBeacons',
+                hint: 'Inspector',
+                run: () => switchTabFromPalette(client, 'ibeacon'),
+              },
+            ]),
         {
           label: 'Tab: Dropped Data',
           hint: 'Inspector',
@@ -164,7 +173,7 @@ export function setupCommandPalette(
 
 function switchTabFromPalette(
   client: TelemetrySocketClient,
-  tab: 'fifo' | 'unique' | 'dropped' | 'gateways' | 'readers',
+  tab: 'fifo' | 'unique' | 'ibeacon' | 'dropped' | 'gateways' | 'readers',
 ): void {
   document.querySelectorAll<HTMLElement>('[data-tab]').forEach((el) => {
     const active = el.dataset.tab === tab;

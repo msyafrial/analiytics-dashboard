@@ -270,7 +270,7 @@ function bootDashboard(): void {
 
     const tabBtn = target.closest<HTMLElement>('[data-tab]');
     if (tabBtn && tabBtn.dataset.tab) {
-      const tab = tabBtn.dataset.tab as 'fifo' | 'unique' | 'dropped' | 'gateways' | 'readers';
+      const tab = tabBtn.dataset.tab as 'fifo' | 'unique' | 'ibeacon' | 'dropped' | 'gateways' | 'readers';
       document.querySelectorAll<HTMLElement>('[data-tab]').forEach((el) => {
         const isCurrent = el === tabBtn;
         el.classList.toggle('is-active', isCurrent);
@@ -283,6 +283,12 @@ function bootDashboard(): void {
     const macBtn = target.closest<HTMLElement>('[data-act="toggle-mac"]');
     if (macBtn?.dataset.mac) {
       client.sendIntent({ toggle_mac: macBtn.dataset.mac });
+      return;
+    }
+
+    const ibeaconBtn = target.closest<HTMLElement>('[data-act="toggle-ibeacon"]');
+    if (ibeaconBtn?.dataset.key) {
+      client.sendIntent({ toggle_ibeacon: ibeaconBtn.dataset.key });
       return;
     }
 

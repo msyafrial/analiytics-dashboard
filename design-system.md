@@ -93,7 +93,7 @@ Three-column responsive bento row (`repeat(3, minmax(0, 1fr))` desktop, 2-column
   - Controls, buttons, inputs, tabs: `8px` (`--radius-control`)
   - Pills, micro-badges, byte cells: `6px` (`--radius-badge`)
 - **Compact Component Row-Count & Table Layout Contracts**:
-  - `Unique Beacons` card headers (`.uc-head`), `.uc-head`/`.slot-head`, `.cmd-status-strip`, `.session-ribbon`, `.scanner-strip`, `.rssi-meta-strip`, `.drop-filter-strip`, and `.raw-strip` (6-segment `Raw 44B`) enforce:
+  - `Unique Beacons` & `Unique iBeacons` card headers (`.uc-head`), `.slot-head`, `.cmd-status-strip`, `.session-ribbon`, `.scanner-strip`, `.rssi-meta-strip`, `.drop-filter-strip`, and `.raw-strip` (6-segment `Raw 44B`) enforce:
     `display: flex; flex-wrap: nowrap; overflow-x: auto; flex-shrink: 0;`
     with `min-width: 0` on ancestors so vertical row wrapping never occurs at any desktop/tablet/mobile width.
   - `FIFO Stream` table (`.fifo-table`) enforces `table-layout: fixed; min-width: 1080px; width: 100%;` with locked column widths (`186px` Time in `YYYY-MM-DD HH:MM:SS.mmm` local millisecond precision, `168px` Gateway, `154px` MAC Address, `172px` Protocol, `88px` RSSI, `158px` PDU/Len, fluid `Decoded Summary` without `Seq` column) and `39px` uniform row height so column geometry stays completely invariant across real-time stream updates.

@@ -545,14 +545,7 @@ fn decode_minew_ext(
 ) -> Option<DecodedBeacon> {
     let payload = if data.starts_with(&[0xE1, 0xFF]) && data.len() >= 24 && data[2] != 0xA1 {
         &data[2..]
-    } else if !data.starts_with(&[0xE1, 0xFF])
-        && data.len() >= 22
-        && (has_uuid_fff1
-            || (!data.starts_with(&[0xAA, 0xFE])
-                && !data.starts_with(&[0xAB, 0xFE])
-                && !data.starts_with(&[0x00, 0xEA])
-                && !data.starts_with(&[0xE0, 0xFE])))
-    {
+    } else if !data.starts_with(&[0xE1, 0xFF]) && has_uuid_fff1 && data.len() == 22 {
         data
     } else {
         return None;

@@ -2,11 +2,12 @@ import { Idiomorph } from 'idiomorph';
 
 export interface ViewportIntentPayload {
   scope?: string;
-  active_tab?: 'fifo' | 'unique' | 'dropped' | 'gateways' | 'readers';
+  active_tab?: 'fifo' | 'unique' | 'ibeacon' | 'dropped' | 'gateways' | 'readers';
   search_query?: string;
   unique_page?: number;
   drop_reason_filter?: number;
   toggle_mac?: string;
+  toggle_ibeacon?: string;
   toggle_beacon?: string;
   toggle_frame?: string;
   toggle_raw?: string;
