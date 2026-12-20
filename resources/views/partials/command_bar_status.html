@@ -1,17 +1,39 @@
-<div class="cmd-status-strip">
-  <span class="conn-pill {% if broker_connected %}is-on{% else %}is-off{% endif %}">
-    <span class="live-dot"></span>
-    <span class="mono-num">{{ broker_label }}</span>
-  </span>
-  <span class="meta-chip mono-num">{{ prefixes_label }}</span>
-  <label class="scope-picker">
-    <span class="scope-lbl">Scope</span>
-    <select id="fleetScopeSelect" class="scope-select mono-num" data-act="scope" aria-label="Fleet Scope">
-      <option value="all" {% if active_scope == "all" %}selected{% endif %}>All Gateways ({{ online_count }}/{{ total_gateways }})</option>
-      {% for gw in gateways %}
-      <option value="{{ gw.key }}" {% if active_scope == gw.key %}selected{% endif %}>{{ gw.display_name }} · {{ gw.current_pps }} pps</option>
-      {% endfor %}
-    </select>
-  </label>
+<div class="cmd-status-wrap">
+  <div class="cmd-status-strip">
+    <span class="conn-pill {% if broker_connected %}is-on{% else %}is-off{% endif %}">
+      <span class="live-dot"></span>
+      <span class="mono-num">{{ broker_label }}</span>
+    </span>
+    <span class="meta-chip mono-num">{{ prefixes_label }}</span>
+  </div>
+  <div class="scope-dropdown-wrap" id="fleetScopeWrap">
+    <button type="button" class="scope-picker scope-trigger" id="fleetScopeToggle" data-act="toggle-scope-menu" aria-haspopup="true" aria-expanded="false">
+      <span class="scope-lbl">Scope</span>
+      <span class="scope-trigger-text mono-num" id="fleetScopeSummary">{{ scope_summary }}</span>
+      <svg class="ico-sm"><use href="#i-chev-down"/></svg>
+    </button>
+    <div class="scope-menu" id="fleetScopeMenu" hidden>
+      <div class="scope-search-wrap">
+        <input type="text" id="fleetScopeSearch" class="scope-search-input" placeholder="Search gateways..." autocomplete="off" aria-label="Search gateways" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
+      </div>
+      <label class="scope-option scope-option-all" data-all-label="All Gateways ({{ online_count }}/{{ total_gateways }})">
+        <input type="checkbox" class="scope-check" data-scope-check="all" {% if active_scope == "all" %}checked{% endif %}>
+        <span class="scope-option-main">All Gateways ({{ online_count }}/{{ total_gateways }})</span>
+      </label>
+      {% if gateways|length > 0 %}
+      <div class="scope-divider"></div>
+      <div class="scope-options-list" id="fleetScopeList">
+        {% for gw in gateways %}
+        <label class="scope-option" data-scope-key="{{ gw.key }}" data-scope-label="{{ gw.display_name }}">
+          <input type="checkbox" class="scope-check" data-scope-check="{{ gw.key }}" {% if gw.key in selected_scopes %}checked{% endif %}>
+          <span class="scope-option-main mono-num">{{ gw.display_name }}</span>
+          <span class="scope-option-meta mono-num">{{ gw.current_pps }} pps</span>
+        </label>
+        {% endfor %}
+        <div class="scope-empty" id="fleetScopeEmpty" hidden>No matching gateways</div>
+      </div>
+      {% endif %}
+    </div>
+  </div>
 </div>
 

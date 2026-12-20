@@ -1,12 +1,25 @@
 import { traceMonotoneSpline, type SplinePoint } from './canvas_perf';
 import type { RssiSeriesPayload, ScannerCurve } from './ws_viewport';
 
-const SERIES_COLORS = ['#0EA5E9', '#10B981', '#F59E0B', '#A855F7'];
+const SERIES_COLORS = [
+  '#0EA5E9',
+  '#10B981',
+  '#F59E0B',
+  '#A855F7',
+  '#EC4899',
+  '#14B8A6',
+  '#F97316',
+  '#6366F1',
+];
 const SERIES_TINTS = [
   'rgba(14, 165, 233, 0.16)',
   'rgba(16, 185, 129, 0.12)',
   'rgba(245, 158, 11, 0.12)',
   'rgba(168, 85, 247, 0.12)',
+  'rgba(236, 72, 153, 0.12)',
+  'rgba(20, 184, 166, 0.12)',
+  'rgba(249, 115, 22, 0.12)',
+  'rgba(99, 102, 241, 0.12)',
 ];
 const RSSI_MIN_DBM = -100;
 const RSSI_MAX_DBM = -10;
@@ -135,6 +148,12 @@ export class RssiOverlayCanvas {
     }
     if (this.series.avg_rssi !== null) {
       parts.push(`<span class="mono-num dim-text">avg ${this.series.avg_rssi} dBm</span>`);
+    }
+    if (this.series.min_rssi !== null) {
+      parts.push(`<span class="mono-num dim-text">min ${this.series.min_rssi} dBm</span>`);
+    }
+    if (this.series.max_rssi !== null) {
+      parts.push(`<span class="mono-num dim-text">max ${this.series.max_rssi} dBm</span>`);
     }
     this.strip.innerHTML = parts.join('');
   }

@@ -7,7 +7,7 @@ use crate::telemetry::realtime_metrics::{
     SignalBandsBuilder, SlidingDropWindow, format_rate_ppm, pct_u8,
 };
 use crate::telemetry::ring_buffer::CircularRingBuffer;
-use crate::telemetry::types::{DropReason, GatewayKey, MacAddress, ProtocolKind};
+use crate::telemetry::types::{DropReason, GatewayKey, MacAddress, ProtocolKind, scope_matches};
 use ahash::RandomState;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MAX_FIFO_TAIL: usize = 30;
 const MAX_DROPPED_TAIL: usize = 10;
 const MAX_SLOTS_PER_BEACON: usize = 6;
+pub const MAX_GATEWAYS_PER_BEACON: usize = 16;
 const ACTIVE_SCANNER_WINDOW_MS: u64 = 5_000;
 const RSSI_FRESH_HOLD_MS: u64 = 3_000;
 const RSSI_10S_BUCKETS: usize = 41;
@@ -283,9 +284,6 @@ pub struct UniqueIbeaconCardView {
     pub ranging: String,
     pub strongest_gateway: String,
     pub extra_scanners: usize,
-    pub rssi: i8,
-    pub rssi_bars: u8,
-    pub rssi_tone: &'static str,
     pub rate_ppm: u32,
     pub rate_label: String,
     pub last_seen_ago: String,
@@ -321,7 +319,7 @@ pub struct RssiChartSeriesPayload {
 }
 
 pub struct UniquePageQuery<'a> {
-    pub scope: Option<&'a GatewayKey>,
+    pub scope: &'a [GatewayKey],
     pub search: &'a str,
     pub page: u32,
     pub per_page: usize,
@@ -332,7 +330,7 @@ pub struct UniquePageQuery<'a> {
 }
 
 pub struct UniqueIbeaconPageQuery<'a> {
-    pub scope: Option<&'a GatewayKey>,
+    pub scope: &'a [GatewayKey],
     pub search: &'a str,
     pub page: u32,
     pub per_page: usize,
@@ -461,16 +459,21 @@ impl BeaconRegistry {
         self.global_drops.window_60s_snapshot(now_ms)
     }
 
-    pub fn active_5s_count(&self, scope: Option<&GatewayKey>, now_ms: u64) -> usize {
+    pub fn active_5s_count(&self, scope: &[GatewayKey], now_ms: u64) -> usize {
         self.entries
             .iter()
             .filter(|entry| {
-                let last_ms = match scope {
-                    None => entry.last_seen_ms,
-                    Some(gw) => match entry.by_gateway.get(gw) {
-                        Some(s) => s.last_seen_ms,
+                let last_ms = if scope.is_empty() {
+                    entry.last_seen_ms
+                } else {
+                    match scope
+                        .iter()
+                        .filter_map(|gw| entry.by_gateway.get(gw).map(|s| s.last_seen_ms))
+                        .max()
+                    {
+                        Some(ms) => ms,
                         None => return false,
-                    },
+                    }
                 };
                 now_ms.saturating_sub(last_ms) <= ACTIVE_SCANNER_WINDOW_MS
             })
@@ -479,7 +482,7 @@ impl BeaconRegistry {
 
     pub fn analytics_snapshot(
         &self,
-        scope: Option<&GatewayKey>,
+        scope: &[GatewayKey],
         gateways: &[GatewaySummaryView],
         now_ms: u64,
     ) -> AnalyticsStripView {
@@ -491,12 +494,23 @@ impl BeaconRegistry {
 
         for entry in self.entries.iter() {
             let v = entry.value();
-            let (rssi, seen_ms) = match scope {
-                None => (v.best_active_rssi, v.last_seen_ms),
-                Some(gw) => match v.by_gateway.get(gw) {
-                    Some(s) => (s.last_rssi, s.last_seen_ms),
-                    None => continue,
-                },
+            let (rssi, seen_ms) = if scope.is_empty() {
+                (v.best_active_rssi, v.last_seen_ms)
+            } else {
+                let mut best_rssi: Option<i8> = None;
+                let mut latest_ms = 0u64;
+                let mut matched = false;
+                for gw in scope {
+                    if let Some(s) = v.by_gateway.get(gw) {
+                        matched = true;
+                        best_rssi = Some(best_rssi.map_or(s.last_rssi, |b| b.max(s.last_rssi)));
+                        latest_ms = latest_ms.max(s.last_seen_ms);
+                    }
+                }
+                if !matched {
+                    continue;
+                }
+                (best_rssi.unwrap_or(v.best_active_rssi), latest_ms)
             };
             bands.push(rssi);
             if now_ms.saturating_sub(seen_ms) <= ACTIVE_SCANNER_WINDOW_MS {
@@ -530,15 +544,16 @@ impl BeaconRegistry {
             })
             .collect();
 
-        let scoped_key = scope.map(GatewayKey::composite);
+        let scoped_keys: Vec<compact_str::CompactString> =
+            scope.iter().map(GatewayKey::composite).collect();
         let total_pps: u64 = gateways
             .iter()
-            .filter(|g| scoped_key.as_ref().is_none_or(|k| g.key == k.as_str()))
+            .filter(|g| scoped_keys.is_empty() || scoped_keys.iter().any(|k| g.key == k.as_str()))
             .map(|g| g.current_pps)
             .sum();
         let mut sorted_gws: Vec<&GatewaySummaryView> = gateways
             .iter()
-            .filter(|g| scoped_key.as_ref().is_none_or(|k| g.key == k.as_str()))
+            .filter(|g| scoped_keys.is_empty() || scoped_keys.iter().any(|k| g.key == k.as_str()))
             .collect();
         sorted_gws.sort_by_key(|g| std::cmp::Reverse(g.current_pps));
         let top_nodes: Vec<NodeLoadItemView> = sorted_gws
@@ -565,24 +580,27 @@ impl BeaconRegistry {
         }
     }
 
-    pub fn unique_count(&self, scope: Option<&GatewayKey>) -> usize {
-        match scope {
-            None => self.entries.len(),
-            Some(gw) => self
-                .entries
-                .iter()
-                .filter(|e| e.by_gateway.contains_key(gw))
-                .count(),
+    pub fn unique_count(&self, scope: &[GatewayKey]) -> usize {
+        if scope.is_empty() {
+            return self.entries.len();
         }
+        self.entries
+            .iter()
+            .filter(|e| scope.iter().any(|gw| e.by_gateway.contains_key(gw)))
+            .count()
     }
 
-    pub fn avg_rssi(&self, scope: Option<&GatewayKey>) -> Option<i32> {
+    pub fn avg_rssi(&self, scope: &[GatewayKey]) -> Option<i32> {
         let mut sum: i64 = 0;
         let mut count: i64 = 0;
         for entry in self.entries.iter() {
-            let rssi = match scope {
-                None => Some(entry.best_active_rssi),
-                Some(gw) => entry.by_gateway.get(gw).map(|s| s.last_rssi),
+            let rssi = if scope.is_empty() {
+                Some(entry.best_active_rssi)
+            } else {
+                scope
+                    .iter()
+                    .filter_map(|gw| entry.by_gateway.get(gw).map(|s| s.last_rssi))
+                    .max()
             };
             if let Some(r) = rssi {
                 sum += i64::from(r);
@@ -594,20 +612,20 @@ impl BeaconRegistry {
 
     pub fn fifo_snapshot(
         &self,
-        scope: Option<&GatewayKey>,
+        scope: &[GatewayKey],
         search: &str,
         limit: usize,
     ) -> Vec<FifoStreamItem> {
-        let scope_str = scope.map(GatewayKey::composite);
+        let scope_strs: Vec<compact_str::CompactString> =
+            scope.iter().map(GatewayKey::composite).collect();
         let q = search.trim().to_ascii_lowercase();
         let guard = self.fifo_tail.lock();
         guard
             .iter_newest_first()
             .into_iter()
             .filter(|item| {
-                let scope_ok = scope_str
-                    .as_ref()
-                    .is_none_or(|s| item.gateway_key == s.as_str());
+                let scope_ok = scope_strs.is_empty()
+                    || scope_strs.iter().any(|s| item.gateway_key == s.as_str());
                 let search_ok = q.is_empty() || item.search_blob.contains(&q);
                 scope_ok && search_ok
             })
@@ -618,21 +636,21 @@ impl BeaconRegistry {
 
     pub fn dropped_snapshot(
         &self,
-        scope: Option<&GatewayKey>,
+        scope: &[GatewayKey],
         reason_filter: Option<u8>,
         search: &str,
         limit: usize,
     ) -> Vec<DroppedFrameItem> {
-        let scope_str = scope.map(GatewayKey::composite);
+        let scope_strs: Vec<compact_str::CompactString> =
+            scope.iter().map(GatewayKey::composite).collect();
         let q = search.trim().to_ascii_lowercase();
         let guard = self.dropped_tail.lock();
         guard
             .iter_newest_first()
             .into_iter()
             .filter(|item| {
-                let scope_ok = scope_str
-                    .as_ref()
-                    .is_none_or(|s| item.gateway_key == s.as_str());
+                let scope_ok = scope_strs.is_empty()
+                    || scope_strs.iter().any(|s| item.gateway_key == s.as_str());
                 let reason_ok = reason_filter.is_none_or(|c| item.reason.code() == c);
                 let search_ok = q.is_empty()
                     || item.mac.to_ascii_lowercase().contains(&q)
@@ -650,41 +668,42 @@ impl BeaconRegistry {
         q: UniquePageQuery<'_>,
     ) -> (Vec<UniqueBeaconView>, usize, u32, u32) {
         let search_q = q.search.trim().to_ascii_lowercase();
-        let mut matching: Vec<UniqueBeaconEntry> = self
+        let mut keys: Vec<(u64, MacAddress)> = self
             .entries
             .iter()
             .filter_map(|e| {
                 let v = e.value();
-                if let Some(gw) = q.scope
-                    && !v.by_gateway.contains_key(gw)
-                {
+                if !q.scope.is_empty() && !q.scope.iter().any(|gw| v.by_gateway.contains_key(gw)) {
                     return None;
                 }
                 if !search_q.is_empty() && !entry_matches_query(v, &search_q) {
                     return None;
                 }
-                Some(v.clone())
+                Some((v.discovery_seq, v.mac))
             })
             .collect();
 
-        matching.sort_by_key(|a| a.discovery_seq);
+        keys.sort_unstable_by_key(|(seq, _)| *seq);
 
-        let total_items = matching.len();
+        let total_items = keys.len();
         let total_pages = total_items.div_ceil(q.per_page).max(1) as u32;
         let current_page = q.page.clamp(1, total_pages);
         let start = usize::from(current_page as u16 - 1).saturating_mul(q.per_page);
-        let slice = matching.into_iter().skip(start).take(q.per_page);
 
-        let views = slice
-            .map(|entry| {
-                build_unique_view(
-                    &entry,
+        let views = keys
+            .into_iter()
+            .skip(start)
+            .take(q.per_page)
+            .filter_map(|(_, mac)| {
+                let entry_ref = self.entries.get(&mac)?;
+                Some(build_unique_view(
+                    entry_ref.value(),
                     q.scope,
                     q.expanded_macs,
                     q.expanded_frames,
                     q.raw_open_keys,
                     q.now_ms,
-                )
+                ))
             })
             .collect();
 
@@ -696,120 +715,96 @@ impl BeaconRegistry {
         q: UniqueIbeaconPageQuery<'_>,
     ) -> (Vec<UniqueIbeaconCardView>, usize, u32, u32) {
         let search_q = q.search.trim().to_ascii_lowercase();
-        let mut grouped: HashMap<CompactString, UniqueIbeaconAcc> = HashMap::new();
-
-        for entry_ref in &self.entries {
-            let entry = entry_ref.value();
-            if let Some(gw) = q.scope
-                && !entry.by_gateway.contains_key(gw)
-            {
-                continue;
-            }
-            for (slot_idx, slot) in entry.slots.iter().enumerate() {
-                if !slot.protocol.is_ibeacon() {
-                    continue;
+        let mut keys: Vec<(u64, MacAddress)> = self
+            .entries
+            .iter()
+            .filter_map(|entry_ref| {
+                let entry = entry_ref.value();
+                if !q.scope.is_empty()
+                    && !q.scope.iter().any(|gw| entry.by_gateway.contains_key(gw))
+                {
+                    return None;
                 }
+                let (_, slot) = pick_best_ibeacon_slot(entry)?;
                 let (Some(uuid), Some(major), Some(minor)) = (
                     slot.decoded.uuid.as_deref(),
                     slot.decoded.major,
                     slot.decoded.minor,
                 ) else {
-                    continue;
+                    return None;
                 };
-                let key = compact_str::format_compact!("{uuid}:{major}:{minor}");
-                let ranging = slot_field_value(&slot.decoded, "ranging");
-                let battery = slot_field_value(&slot.decoded, "battery");
-                let raw_key = compact_str::format_compact!("{}#{slot_idx}", entry.mac.to_compact());
-                let acc = grouped
-                    .entry(key.clone())
-                    .or_insert_with(|| UniqueIbeaconAcc {
-                        discovery_seq: entry.discovery_seq,
-                        ibeacon_key: key,
-                        uuid: uuid.to_owned(),
-                        major,
-                        minor,
-                        mac: entry.mac,
-                        protocol: slot.protocol,
-                        battery: String::from("-"),
-                        ranging: String::from("-"),
-                        strongest_gateway: entry.strongest_gateway.clone(),
-                        best_active_rssi: entry.best_active_rssi,
-                        last_seen_ms: entry.last_seen_ms,
-                        slot_last_seen_ms: 0,
-                        raw_key: raw_key.clone(),
-                        best_frame: slot.frame,
-                        by_gateway: HashMap::new(),
-                    });
-
-                acc.discovery_seq = acc.discovery_seq.min(entry.discovery_seq);
-                if entry.last_seen_ms >= acc.last_seen_ms {
-                    acc.last_seen_ms = entry.last_seen_ms;
-                }
-                if slot.last_seen_ms >= acc.slot_last_seen_ms {
-                    acc.slot_last_seen_ms = slot.last_seen_ms;
-                    acc.mac = entry.mac;
-                    acc.raw_key = raw_key;
-                    acc.best_frame = slot.frame;
-                    if acc.battery == "-" || battery != "-" {
-                        acc.protocol = slot.protocol;
-                    }
-                }
-                if battery != "-" {
-                    acc.battery = battery;
-                    acc.protocol = slot.protocol;
-                }
-                if acc.ranging == "-"
-                    || (ranging != "-" && slot.last_seen_ms >= acc.slot_last_seen_ms)
+                if !search_q.is_empty()
+                    && !ibeacon_entry_matches(entry, slot.protocol, uuid, major, minor, &search_q)
                 {
-                    acc.ranging = ranging;
+                    return None;
                 }
-                for (gw, s) in &entry.by_gateway {
-                    let s_ppm = s.rolling_rate.rate_ppm(q.now_ms);
-                    acc.by_gateway
-                        .entry(gw.clone())
-                        .and_modify(|m| {
-                            m.last_rssi = m.last_rssi.max(s.last_rssi);
-                            m.min_rssi = m.min_rssi.min(s.min_rssi);
-                            m.max_rssi = m.max_rssi.max(s.max_rssi);
-                            m.rssi_sum = m.rssi_sum.saturating_add(s.rssi_sum);
-                            m.pkt_count = m.pkt_count.saturating_add(s.pkt_count);
-                            m.rate_ppm = m.rate_ppm.saturating_add(s_ppm);
-                            m.last_seen_ms = m.last_seen_ms.max(s.last_seen_ms);
-                        })
-                        .or_insert_with(|| MergedIbeaconSighting {
-                            last_rssi: s.last_rssi,
-                            min_rssi: s.min_rssi,
-                            max_rssi: s.max_rssi,
-                            rssi_sum: s.rssi_sum,
-                            pkt_count: s.pkt_count,
-                            rate_ppm: s_ppm,
-                            last_seen_ms: s.last_seen_ms,
-                        });
-                }
-            }
-        }
-
-        let mut matching: Vec<UniqueIbeaconAcc> = grouped
-            .into_values()
-            .map(|mut acc| {
-                recompute_acc_strongest(&mut acc, q.now_ms);
-                acc
+                Some((entry.discovery_seq, entry.mac))
             })
-            .filter(|acc| search_q.is_empty() || ibeacon_acc_matches(acc, &search_q))
             .collect();
 
-        matching.sort_by_key(|a| a.discovery_seq);
+        keys.sort_unstable_by_key(|(seq, _)| *seq);
 
-        let total_items = matching.len();
+        let total_items = keys.len();
         let total_pages = total_items.div_ceil(q.per_page).max(1) as u32;
         let current_page = q.page.clamp(1, total_pages);
         let start = usize::from(current_page as u16 - 1).saturating_mul(q.per_page);
-        let views = matching
+
+        let views = keys
             .into_iter()
             .skip(start)
             .take(q.per_page)
-            .map(|acc| {
-                build_unique_ibeacon_view(&acc, q.scope, q.expanded_keys, q.raw_open_keys, q.now_ms)
+            .filter_map(|(_, mac)| {
+                let entry_ref = self.entries.get(&mac)?;
+                let entry = entry_ref.value();
+                let (slot_idx, slot) = pick_best_ibeacon_slot(entry)?;
+                let (Some(uuid), Some(major), Some(minor)) = (
+                    slot.decoded.uuid.as_deref(),
+                    slot.decoded.major,
+                    slot.decoded.minor,
+                ) else {
+                    return None;
+                };
+                let mac_str = entry.mac.to_compact();
+                let raw_key = compact_str::format_compact!("{mac_str}#{slot_idx}");
+                let battery = pick_ibeacon_field(entry, "battery");
+                let ranging = pick_ibeacon_field(entry, "ranging");
+                let acc = UniqueIbeaconAcc {
+                    ibeacon_key: mac_str,
+                    uuid: uuid.to_owned(),
+                    major,
+                    minor,
+                    mac: entry.mac,
+                    protocol: slot.protocol,
+                    battery,
+                    ranging,
+                    strongest_gateway: entry.strongest_gateway.clone(),
+                    last_seen_ms: entry.last_seen_ms,
+                    raw_key,
+                    best_frame: slot.frame,
+                    by_gateway: entry
+                        .by_gateway
+                        .iter()
+                        .map(|(gw, s)| {
+                            (
+                                gw.clone(),
+                                MergedIbeaconSighting {
+                                    last_rssi: s.last_rssi,
+                                    rssi_sum: s.rssi_sum,
+                                    pkt_count: s.pkt_count,
+                                    rate_ppm: s.rolling_rate.rate_ppm(q.now_ms),
+                                    last_seen_ms: s.last_seen_ms,
+                                },
+                            )
+                        })
+                        .collect(),
+                };
+                Some(build_unique_ibeacon_view(
+                    &acc,
+                    q.scope,
+                    q.expanded_keys,
+                    q.raw_open_keys,
+                    q.now_ms,
+                ))
             })
             .collect();
 
@@ -818,7 +813,7 @@ impl BeaconRegistry {
 
     pub fn list_mac_options(
         &self,
-        scope: Option<&GatewayKey>,
+        scope: &[GatewayKey],
         search: &str,
     ) -> Vec<(String, String, i8)> {
         let q = search.trim().to_ascii_lowercase();
@@ -827,9 +822,7 @@ impl BeaconRegistry {
             .iter()
             .filter_map(|e| {
                 let v = e.value();
-                if let Some(gw) = scope
-                    && !v.by_gateway.contains_key(gw)
-                {
+                if !scope.is_empty() && !scope.iter().any(|gw| v.by_gateway.contains_key(gw)) {
                     return None;
                 }
                 let mac_str = v.mac.to_string();
@@ -840,9 +833,15 @@ impl BeaconRegistry {
                 {
                     return None;
                 }
-                let rssi = scope
-                    .and_then(|gw| v.by_gateway.get(gw).map(|s| s.last_rssi))
-                    .unwrap_or(v.best_active_rssi);
+                let rssi = if scope.is_empty() {
+                    v.best_active_rssi
+                } else {
+                    scope
+                        .iter()
+                        .filter_map(|gw| v.by_gateway.get(gw).map(|s| s.last_rssi))
+                        .max()
+                        .unwrap_or(v.best_active_rssi)
+                };
                 Some((v.discovery_seq, mac_str, proto, rssi))
             })
             .collect();
@@ -853,21 +852,19 @@ impl BeaconRegistry {
             .collect()
     }
 
-    pub fn contains_mac_in_scope(&self, mac: MacAddress, scope: Option<&GatewayKey>) -> bool {
+    pub fn contains_mac_in_scope(&self, mac: MacAddress, scope: &[GatewayKey]) -> bool {
         let Some(entry) = self.entries.get(&mac) else {
             return false;
         };
-        scope.is_none_or(|gw| entry.by_gateway.contains_key(gw))
+        scope.is_empty() || scope.iter().any(|gw| entry.by_gateway.contains_key(gw))
     }
 
-    pub fn first_mac_in_scope(&self, scope: Option<&GatewayKey>) -> Option<MacAddress> {
+    pub fn first_mac_in_scope(&self, scope: &[GatewayKey]) -> Option<MacAddress> {
         self.entries
             .iter()
             .filter_map(|e| {
                 let v = e.value();
-                if let Some(gw) = scope
-                    && !v.by_gateway.contains_key(gw)
-                {
+                if !scope.is_empty() && !scope.iter().any(|gw| v.by_gateway.contains_key(gw)) {
                     return None;
                 }
                 Some((v.discovery_seq, v.mac))
@@ -921,8 +918,7 @@ impl BeaconRegistry {
         &self,
         mac: MacAddress,
         window_sec: u8,
-        scope: Option<&GatewayKey>,
-        overlay_all: bool,
+        scope: &[GatewayKey],
     ) -> RssiChartSeriesPayload {
         let is_fast = window_sec <= 10;
         let step_ms = if is_fast { 250 } else { 1000 };
@@ -942,28 +938,19 @@ impl BeaconRegistry {
             };
         };
 
-        let mut sightings: Vec<&GatewaySighting> = entry.by_gateway.values().collect();
-        let mut selected: Vec<&GatewaySighting> = match (overlay_all, scope) {
-            (false, Some(gw)) => sightings
-                .into_iter()
-                .filter(|s| &s.gateway_key == gw)
-                .take(1)
-                .collect(),
-            (false, None) => sightings
-                .into_iter()
-                .filter(|s| s.gateway_key == entry.strongest_gateway)
-                .take(1)
-                .collect(),
-            (true, _) => {
-                sightings.sort_by_key(|a| {
-                    (
-                        std::cmp::Reverse(a.pkt_count),
-                        a.gateway_key.composite().to_owned(),
-                    )
-                });
-                sightings.into_iter().take(4).collect()
-            }
-        };
+        let mut sightings: Vec<&GatewaySighting> = entry
+            .by_gateway
+            .values()
+            .filter(|s| scope_matches(scope, &s.gateway_key))
+            .collect();
+        sightings.sort_by_key(|a| {
+            (
+                std::cmp::Reverse(a.pkt_count),
+                a.gateway_key.composite().to_owned(),
+            )
+        });
+        let limit = if scope.is_empty() { 4 } else { 8 };
+        let mut selected: Vec<&GatewaySighting> = sightings.into_iter().take(limit).collect();
         selected.sort_by(|a, b| a.gateway_key.cmp(&b.gateway_key));
 
         let mut curves = Vec::with_capacity(selected.len());
@@ -1036,15 +1023,13 @@ impl BeaconRegistry {
         }
     }
 
-    pub fn export_snapshot(&self, scope: Option<&GatewayKey>) -> Vec<UniqueBeaconEntry> {
+    pub fn export_snapshot(&self, scope: &[GatewayKey]) -> Vec<UniqueBeaconEntry> {
         let mut rows: Vec<UniqueBeaconEntry> = self
             .entries
             .iter()
             .filter_map(|e| {
                 let v = e.value();
-                if let Some(gw) = scope
-                    && !v.by_gateway.contains_key(gw)
-                {
+                if !scope.is_empty() && !scope.iter().any(|gw| v.by_gateway.contains_key(gw)) {
                     return None;
                 }
                 Some(v.clone())
@@ -1087,15 +1072,7 @@ impl BeaconRegistry {
             entry.primary_protocol = decoded.protocol;
         }
 
-        match entry.by_gateway.get_mut(gateway_key) {
-            Some(s) => s.update(frame.rssi.0, now_ms),
-            None => {
-                entry.by_gateway.insert(
-                    gateway_key.clone(),
-                    GatewaySighting::new(gateway_key.clone(), frame.rssi.0, now_ms),
-                );
-            }
-        }
+        insert_gateway_sighting_bounded(&mut entry.by_gateway, gateway_key, frame.rssi.0, now_ms);
 
         recompute_strongest_gateway(&mut entry, now_ms);
         upsert_protocol_slot(&mut entry.slots, gateway_key, frame, decoded, now_ms)
@@ -1129,6 +1106,51 @@ impl BeaconRegistry {
 fn update_oldest(slot: &mut Option<(MacAddress, u64)>, mac: MacAddress, ts: u64) {
     if slot.is_none_or(|(_, old_ts)| ts < old_ts) {
         *slot = Some((mac, ts));
+    }
+}
+
+fn insert_gateway_sighting_bounded(
+    by_gateway: &mut HashMap<GatewayKey, GatewaySighting>,
+    gateway_key: &GatewayKey,
+    rssi: i8,
+    now_ms: u64,
+) {
+    if let Some(s) = by_gateway.get_mut(gateway_key) {
+        s.update(rssi, now_ms);
+        return;
+    }
+    if by_gateway.len() < MAX_GATEWAYS_PER_BEACON {
+        by_gateway.insert(
+            gateway_key.clone(),
+            GatewaySighting::new(gateway_key.clone(), rssi, now_ms),
+        );
+        return;
+    }
+
+    let mut victim: Option<(GatewayKey, i8, u64, bool)> = None;
+    for (gw, s) in by_gateway.iter() {
+        let stale = now_ms.saturating_sub(s.last_seen_ms) > ACTIVE_SCANNER_WINDOW_MS;
+        let replace = match &victim {
+            None => true,
+            Some((_, v_rssi, v_ts, v_stale)) => match (stale, *v_stale) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => s.last_rssi < *v_rssi || (s.last_rssi == *v_rssi && s.last_seen_ms < *v_ts),
+            },
+        };
+        if replace {
+            victim = Some((gw.clone(), s.last_rssi, s.last_seen_ms, stale));
+        }
+    }
+
+    if let Some((v_key, v_rssi, _, v_stale)) = victim
+        && (v_stale || rssi > v_rssi)
+    {
+        by_gateway.remove(&v_key);
+        by_gateway.insert(
+            gateway_key.clone(),
+            GatewaySighting::new(gateway_key.clone(), rssi, now_ms),
+        );
     }
 }
 
@@ -1227,47 +1249,45 @@ fn build_fifo_item(
 
 fn build_unique_view(
     entry: &UniqueBeaconEntry,
-    scope: Option<&GatewayKey>,
+    scope: &[GatewayKey],
     expanded_macs: &std::collections::HashSet<MacAddress>,
     expanded_frames: &std::collections::HashSet<CompactString>,
     raw_open_keys: &std::collections::HashSet<CompactString>,
     now_ms: u64,
 ) -> UniqueBeaconView {
     let mac_str = entry.mac.to_string();
-    let (primary_gw, display_rssi, rate_ppm) = match scope {
-        Some(gw) => {
-            if let Some(s) = entry.by_gateway.get(gw) {
-                (
-                    gw.composite().to_string(),
-                    s.last_rssi,
-                    s.rolling_rate.rate_ppm(now_ms),
-                )
-            } else {
-                (
-                    entry.strongest_gateway.composite().to_string(),
-                    entry.best_active_rssi,
-                    entry_rate_ppm(entry, None, now_ms),
-                )
-            }
-        }
-        None => (
+    let matching_sightings: Vec<&GatewaySighting> = entry
+        .by_gateway
+        .values()
+        .filter(|s| scope_matches(scope, &s.gateway_key))
+        .collect();
+    let best_matching = matching_sightings.iter().max_by_key(|s| s.last_rssi);
+    let (primary_gw, display_rssi, rate_ppm) = if scope.is_empty() {
+        (
             entry.strongest_gateway.composite().to_string(),
             entry.best_active_rssi,
-            entry_rate_ppm(entry, None, now_ms),
-        ),
+            entry_rate_ppm(entry, &[], now_ms),
+        )
+    } else if let Some(s) = best_matching {
+        (
+            s.gateway_key.composite().to_string(),
+            s.last_rssi,
+            entry_rate_ppm(entry, scope, now_ms),
+        )
+    } else {
+        (
+            entry.strongest_gateway.composite().to_string(),
+            entry.best_active_rssi,
+            entry_rate_ppm(entry, &[], now_ms),
+        )
     };
 
-    let extra_scanners = if scope.is_some() {
-        0
-    } else {
-        entry.by_gateway.len().saturating_sub(1)
-    };
+    let extra_scanners = matching_sightings.len().saturating_sub(1);
     let card_open = expanded_macs.contains(&entry.mac);
 
     let mut sightings: Vec<ScannerSightingView> = if card_open {
-        entry
-            .by_gateway
-            .values()
+        matching_sightings
+            .into_iter()
             .map(|s| {
                 let s_ppm = s.rolling_rate.rate_ppm(now_ms);
                 ScannerSightingView {
@@ -1345,17 +1365,14 @@ fn build_unique_view(
     }
 }
 
-pub fn entry_rate_ppm(entry: &UniqueBeaconEntry, scope: Option<&GatewayKey>, now_ms: u64) -> u32 {
-    match scope {
-        Some(gw) => entry
-            .by_gateway
-            .get(gw)
-            .map(|s| s.rolling_rate.rate_ppm(now_ms))
-            .unwrap_or(0),
-        None => entry.by_gateway.values().fold(0u32, |acc, s| {
+pub fn entry_rate_ppm(entry: &UniqueBeaconEntry, scope: &[GatewayKey], now_ms: u64) -> u32 {
+    entry
+        .by_gateway
+        .iter()
+        .filter(|(gw, _)| scope_matches(scope, gw))
+        .fold(0u32, |acc, (_, s)| {
             acc.saturating_add(s.rolling_rate.rate_ppm(now_ms))
-        }),
-    }
+        })
 }
 
 fn entry_matches_query(entry: &UniqueBeaconEntry, q: &str) -> bool {
@@ -1460,8 +1477,6 @@ fn format_epoch_full_ms(epoch_sec: u32, now_ms: u64) -> (u64, String) {
 
 struct MergedIbeaconSighting {
     last_rssi: i8,
-    min_rssi: i8,
-    max_rssi: i8,
     rssi_sum: i64,
     pkt_count: u64,
     rate_ppm: u32,
@@ -1469,7 +1484,6 @@ struct MergedIbeaconSighting {
 }
 
 struct UniqueIbeaconAcc {
-    discovery_seq: u64,
     ibeacon_key: CompactString,
     uuid: String,
     major: u16,
@@ -1479,12 +1493,47 @@ struct UniqueIbeaconAcc {
     battery: String,
     ranging: String,
     strongest_gateway: GatewayKey,
-    best_active_rssi: i8,
     last_seen_ms: u64,
-    slot_last_seen_ms: u64,
     raw_key: CompactString,
     best_frame: MqttBleFrame44,
     by_gateway: HashMap<GatewayKey, MergedIbeaconSighting>,
+}
+
+fn pick_best_ibeacon_slot(entry: &UniqueBeaconEntry) -> Option<(usize, &BeaconSlotRecord)> {
+    let mut best: Option<(usize, &BeaconSlotRecord, bool)> = None;
+    for (idx, slot) in entry.slots.iter().enumerate() {
+        if !slot.protocol.is_ibeacon()
+            || slot.decoded.uuid.is_none()
+            || slot.decoded.major.is_none()
+            || slot.decoded.minor.is_none()
+        {
+            continue;
+        }
+        let has_batt = slot_field_value(&slot.decoded, "battery") != "-";
+        let replace = match best {
+            None => true,
+            Some((_, prev, prev_batt)) => {
+                (has_batt && !prev_batt)
+                    || (has_batt == prev_batt && slot.last_seen_ms >= prev.last_seen_ms)
+            }
+        };
+        if replace {
+            best = Some((idx, slot, has_batt));
+        }
+    }
+    best.map(|(idx, slot, _)| (idx, slot))
+}
+
+fn pick_ibeacon_field(entry: &UniqueBeaconEntry, key: &str) -> String {
+    for slot in &entry.slots {
+        if slot.protocol.is_ibeacon() {
+            let val = slot_field_value(&slot.decoded, key);
+            if val != "-" {
+                return val;
+            }
+        }
+    }
+    String::from("-")
 }
 
 fn slot_field_value(decoded: &DecodedBeacon, key: &str) -> String {
@@ -1496,36 +1545,24 @@ fn slot_field_value(decoded: &DecodedBeacon, key: &str) -> String {
         .unwrap_or_else(|| String::from("-"))
 }
 
-fn recompute_acc_strongest(acc: &mut UniqueIbeaconAcc, now_ms: u64) {
-    let mut best: Option<(&GatewayKey, i8)> = None;
-    let mut fallback: Option<(&GatewayKey, i8)> = None;
-    for (gw, s) in &acc.by_gateway {
-        if now_ms.saturating_sub(s.last_seen_ms) <= ACTIVE_SCANNER_WINDOW_MS
-            && best.is_none_or(|(_, r)| s.last_rssi > r)
-        {
-            best = Some((gw, s.last_rssi));
-        }
-        if fallback.is_none_or(|(_, r)| s.last_rssi > r) {
-            fallback = Some((gw, s.last_rssi));
-        }
-    }
-    if let Some((gw, rssi)) = best.or(fallback) {
-        acc.strongest_gateway = gw.clone();
-        acc.best_active_rssi = rssi;
-    }
-}
-
-fn ibeacon_acc_matches(acc: &UniqueIbeaconAcc, q: &str) -> bool {
-    if acc.uuid.to_ascii_lowercase().contains(q)
-        || acc.mac.to_string().to_ascii_lowercase().contains(q)
-        || acc.protocol.label().to_ascii_lowercase().contains(q)
-        || acc.protocol.code().contains(q)
-        || acc
+fn ibeacon_entry_matches(
+    entry: &UniqueBeaconEntry,
+    protocol: ProtocolKind,
+    uuid: &str,
+    major: u16,
+    minor: u16,
+    q: &str,
+) -> bool {
+    if uuid.to_ascii_lowercase().contains(q)
+        || entry.mac.to_string().to_ascii_lowercase().contains(q)
+        || protocol.label().to_ascii_lowercase().contains(q)
+        || protocol.code().contains(q)
+        || entry
             .strongest_gateway
             .composite()
             .to_ascii_lowercase()
             .contains(q)
-        || acc
+        || entry
             .by_gateway
             .keys()
             .any(|gw| gw.composite().to_ascii_lowercase().contains(q))
@@ -1539,14 +1576,14 @@ fn ibeacon_acc_matches(acc: &UniqueIbeaconAcc, q: &str) -> bool {
                 parts[0].trim().parse::<u16>().ok(),
                 parts[1].trim().parse::<u16>().ok(),
             ) {
-                (Some(a), Some(b)) => return a == acc.major && b == acc.minor,
-                (Some(a), None) => return a == acc.major,
-                (None, Some(b)) => return b == acc.minor,
+                (Some(a), Some(b)) => return a == major && b == minor,
+                (Some(a), None) => return a == major,
+                (None, Some(b)) => return b == minor,
                 (None, None) => {}
             }
         }
     } else if let Ok(n) = q.parse::<u16>()
-        && (acc.major == n || acc.minor == n)
+        && (major == n || minor == n)
     {
         return true;
     }
@@ -1555,40 +1592,33 @@ fn ibeacon_acc_matches(acc: &UniqueIbeaconAcc, q: &str) -> bool {
 
 fn build_unique_ibeacon_view(
     acc: &UniqueIbeaconAcc,
-    scope: Option<&GatewayKey>,
+    scope: &[GatewayKey],
     expanded_keys: &std::collections::HashSet<CompactString>,
     raw_open_keys: &std::collections::HashSet<CompactString>,
     now_ms: u64,
 ) -> UniqueIbeaconCardView {
-    let total_rate: u32 = acc
+    let matching_sightings: Vec<(&GatewayKey, &MergedIbeaconSighting)> = acc
         .by_gateway
-        .values()
-        .fold(0u32, |sum, s| sum.saturating_add(s.rate_ppm));
-    let (primary_gw, display_rssi, rate_ppm) = match scope {
-        Some(gw) => match acc.by_gateway.get(gw) {
-            Some(s) => (gw.composite().to_string(), s.last_rssi, s.rate_ppm),
-            None => (
-                acc.strongest_gateway.composite().to_string(),
-                acc.best_active_rssi,
-                total_rate,
-            ),
-        },
-        None => (
-            acc.strongest_gateway.composite().to_string(),
-            acc.best_active_rssi,
-            total_rate,
-        ),
-    };
-    let extra_scanners = if scope.is_some() {
-        0
+        .iter()
+        .filter(|(gw, _)| scope_matches(scope, gw))
+        .collect();
+    let total_rate: u32 = matching_sightings
+        .iter()
+        .fold(0u32, |sum, (_, s)| sum.saturating_add(s.rate_ppm));
+    let best_gw = matching_sightings.iter().max_by_key(|(_, s)| s.last_rssi);
+    let (primary_gw, rate_ppm) = if scope.is_empty() {
+        (acc.strongest_gateway.composite().to_string(), total_rate)
+    } else if let Some((gw, _)) = best_gw {
+        (gw.composite().to_string(), total_rate)
     } else {
-        acc.by_gateway.len().saturating_sub(1)
+        (acc.strongest_gateway.composite().to_string(), total_rate)
     };
+    let extra_scanners = matching_sightings.len().saturating_sub(1);
     let card_open = expanded_keys.contains(&acc.ibeacon_key);
     let raw_open = card_open && raw_open_keys.contains(&acc.raw_key);
     let mut sightings: Vec<ScannerSightingView> = if card_open {
-        acc.by_gateway
-            .iter()
+        matching_sightings
+            .into_iter()
             .map(|(gw, s)| ScannerSightingView {
                 gateway_key: gw.composite().to_string(),
                 rssi: s.last_rssi,
@@ -1622,9 +1652,6 @@ fn build_unique_ibeacon_view(
         ranging: acc.ranging.clone(),
         strongest_gateway: primary_gw,
         extra_scanners,
-        rssi: display_rssi,
-        rssi_bars: rssi_bars(display_rssi),
-        rssi_tone: rssi_tone(display_rssi),
         rate_ppm,
         rate_label: format_rate_ppm(rate_ppm),
         last_seen_ago: format_ago(now_ms.saturating_sub(acc.last_seen_ms) / 1000),

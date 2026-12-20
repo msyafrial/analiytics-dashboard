@@ -2,6 +2,7 @@ import { Idiomorph } from 'idiomorph';
 
 export interface ViewportIntentPayload {
   scope?: string;
+  scopes?: string[];
   active_tab?: 'fifo' | 'unique' | 'ibeacon' | 'dropped' | 'gateways' | 'readers';
   search_query?: string;
   unique_page?: number;
@@ -58,12 +59,30 @@ export interface DeltaEnvelope {
   message?: string;
 }
 
+export function filterScopeMenuOptions(): void {
+  const input = document.getElementById('fleetScopeSearch') as HTMLInputElement | null;
+  const list = document.getElementById('fleetScopeList');
+  if (!list) return;
+  const q = (input?.value ?? '').trim().toLowerCase();
+  let visible = 0;
+  list.querySelectorAll<HTMLElement>('[data-scope-key]').forEach((row) => {
+    const key = (row.dataset.scopeKey ?? '').toLowerCase();
+    const lbl = (row.dataset.scopeLabel ?? '').toLowerCase();
+    const match = !q || key.includes(q) || lbl.includes(q);
+    row.hidden = !match;
+    if (match) visible += 1;
+  });
+  const empty = document.getElementById('fleetScopeEmpty');
+  if (empty) empty.hidden = visible > 0;
+}
+
 export class TelemetrySocketClient {
   private ws: WebSocket | null = null;
   private retryMs = 1000;
   private closed = false;
   private readonly onDelta: (msg: DeltaEnvelope) => void;
   private readonly wsEndpoint: string;
+  private pendingScope: string | null = null;
 
   constructor(onDelta: (msg: DeltaEnvelope) => void, wsEndpoint = '/ws/telemetry') {
     this.onDelta = onDelta;
@@ -84,6 +103,11 @@ export class TelemetrySocketClient {
     sock.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(ev.data) as DeltaEnvelope;
+        if (parsed.active_scope && this.pendingScope !== null) {
+          if (parsed.active_scope === this.pendingScope) {
+            this.pendingScope = null;
+          }
+        }
         if (parsed.kind === 'telemetry_delta' && parsed.fragments) {
           this.morphFragments(parsed.fragments);
         }
@@ -100,6 +124,10 @@ export class TelemetrySocketClient {
         window.setTimeout(() => this.connect(), wait);
       }
     };
+  }
+
+  setPendingScope(scope: string | null): void {
+    this.pendingScope = scope;
   }
 
   sendIntent(intent: ViewportIntentPayload): void {
@@ -122,10 +150,46 @@ export class TelemetrySocketClient {
       if (!domId) continue;
       const el = document.getElementById(domId);
       if (el) {
+        const scopeListBefore =
+          domId === 'commandBarStatus' ? document.getElementById('fleetScopeList') : null;
+        const savedScrollTop = scopeListBefore ? scopeListBefore.scrollTop : 0;
         Idiomorph.morph(el, html, {
           morphStyle: 'innerHTML',
           ignoreActiveValue: true,
+          callbacks: {
+            beforeAttributeUpdated: (attrName, node) => {
+              if (!(node instanceof Element)) return true;
+              if (attrName === 'hidden' && node.id === 'fleetScopeMenu') return false;
+              if (attrName === 'aria-expanded' && node.id === 'fleetScopeToggle') return false;
+              if (
+                this.pendingScope !== null &&
+                attrName === 'checked' &&
+                node.hasAttribute('data-scope-check')
+              ) {
+                return false;
+              }
+              return true;
+            },
+            beforeNodeMorphed: (oldNode) => {
+              if (oldNode instanceof Element && oldNode.id === 'fleetScopeSearch') {
+                return false;
+              }
+              if (
+                this.pendingScope !== null &&
+                oldNode instanceof Element &&
+                oldNode.id === 'fleetScopeSummary'
+              ) {
+                return false;
+              }
+              return true;
+            },
+          },
         });
+        if (domId === 'commandBarStatus') {
+          filterScopeMenuOptions();
+          const scopeListAfter = document.getElementById('fleetScopeList');
+          if (scopeListAfter) scopeListAfter.scrollTop = savedScrollTop;
+        }
       }
     }
   }

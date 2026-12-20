@@ -12,6 +12,10 @@ export function setupMacCombobox(client: TelemetrySocketClient): void {
     list.hidden = false;
   });
 
+  input.addEventListener('click', () => {
+    list.hidden = false;
+  });
+
   input.addEventListener('input', () => {
     list.hidden = false;
     if (timer !== null) window.clearTimeout(timer);

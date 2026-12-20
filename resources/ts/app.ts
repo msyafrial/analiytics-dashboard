@@ -3,7 +3,11 @@ import { PerfChartCanvas } from './canvas_perf';
 import { RssiOverlayCanvas } from './canvas_rssi';
 import { setupMacCombobox } from './combobox';
 import { setupCommandPalette } from './command_palette';
-import { TelemetrySocketClient, type PerfPoint } from './ws_viewport';
+import {
+  filterScopeMenuOptions,
+  TelemetrySocketClient,
+  type PerfPoint,
+} from './ws_viewport';
 
 function csrfToken(): string {
   return document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content ?? '';
@@ -183,13 +187,95 @@ function bootDashboard(): void {
     });
   }
 
+  const closeScopeMenu = () => {
+    const menu = document.getElementById('fleetScopeMenu');
+    const toggle = document.getElementById('fleetScopeToggle');
+    const search = document.getElementById('fleetScopeSearch') as HTMLInputElement | null;
+    if (menu) menu.hidden = true;
+    if (toggle) toggle.setAttribute('aria-expanded', 'false');
+    if (search && search.value) {
+      search.value = '';
+      filterScopeMenuOptions();
+    }
+  };
+
+  document.addEventListener('input', (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (target?.id === 'fleetScopeSearch') {
+      filterScopeMenuOptions();
+    }
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      closeScopeMenu();
+    }
+  });
+
   document.addEventListener('change', (ev) => {
-    const select = (ev.target as HTMLElement | null)?.closest<HTMLSelectElement>(
-      '[data-act="scope"]',
-    );
+    const target = ev.target as HTMLElement | null;
+    if (!target) return;
+
+    const scopeCheck = target.closest<HTMLInputElement>('[data-scope-check]');
+    if (scopeCheck) {
+      const menu = document.getElementById('fleetScopeMenu');
+      if (!menu) return;
+      const allBox = menu.querySelector<HTMLInputElement>('[data-scope-check="all"]');
+      const gwBoxes = Array.from(
+        menu.querySelectorAll<HTMLInputElement>('[data-scope-check]:not([data-scope-check="all"])'),
+      );
+      if (scopeCheck.dataset.scopeCheck === 'all') {
+        if (scopeCheck.checked) {
+          gwBoxes.forEach((b) => {
+            b.checked = false;
+          });
+          activeScope = 'all';
+        } else {
+          scopeCheck.checked = true;
+          return;
+        }
+      } else {
+        const checked = gwBoxes.filter((b) => b.checked);
+        if (checked.length === 0) {
+          if (allBox) allBox.checked = true;
+          activeScope = 'all';
+        } else {
+          if (allBox) allBox.checked = false;
+          activeScope = checked
+            .map((b) => b.dataset.scopeCheck ?? '')
+            .filter(Boolean)
+            .sort()
+            .join(',');
+        }
+      }
+
+      const summary = document.getElementById('fleetScopeSummary');
+      if (summary) {
+        if (activeScope === 'all') {
+          const allRow = menu.querySelector<HTMLElement>('.scope-option-all');
+          summary.textContent = allRow?.dataset.allLabel ?? 'All Gateways';
+        } else {
+          const checked = gwBoxes.filter((b) => b.checked);
+          if (checked.length === 1) {
+            const row = checked[0].closest<HTMLElement>('[data-scope-label]');
+            summary.textContent = row?.dataset.scopeLabel ?? activeScope;
+          } else {
+            summary.textContent = `${checked.length} Gateways`;
+          }
+        }
+      }
+
+      updateExportLinks(activeScope, activeMac, activeWin);
+      client.setPendingScope(activeScope);
+      client.sendIntent({ scope: activeScope });
+      return;
+    }
+
+    const select = target.closest<HTMLSelectElement>('[data-act="scope"]');
     if (select) {
       activeScope = select.value;
       updateExportLinks(activeScope, activeMac, activeWin);
+      client.setPendingScope(activeScope);
       client.sendIntent({ scope: select.value });
     }
   });
@@ -213,6 +299,27 @@ function bootDashboard(): void {
   document.addEventListener('click', async (ev) => {
     const target = ev.target as HTMLElement | null;
     if (!target) return;
+
+    if (target.closest('[data-act="toggle-scope-menu"]')) {
+      const menu = document.getElementById('fleetScopeMenu');
+      const toggle = document.getElementById('fleetScopeToggle');
+      if (menu) {
+        const nextHidden = !menu.hidden;
+        menu.hidden = nextHidden;
+        if (toggle) toggle.setAttribute('aria-expanded', String(!nextHidden));
+        if (!nextHidden) {
+          filterScopeMenuOptions();
+          const search = document.getElementById('fleetScopeSearch') as HTMLInputElement | null;
+          search?.focus();
+        } else {
+          closeScopeMenu();
+        }
+      }
+      return;
+    }
+    if (!target.closest('#fleetScopeWrap')) {
+      closeScopeMenu();
+    }
 
     const exportMenu = document.getElementById('exportMenu');
     if (target.closest('[data-act="toggle-export"]')) {
@@ -349,6 +456,7 @@ function bootDashboard(): void {
     if (focusBtn?.dataset.scope) {
       activeScope = focusBtn.dataset.scope;
       updateExportLinks(activeScope, activeMac, activeWin);
+      client.setPendingScope(activeScope);
       client.sendIntent({ scope: focusBtn.dataset.scope });
       return;
     }

@@ -1,89 +1,127 @@
-<div class="unique-list">
-  {% for card in cards %}
-  <article class="uc-card {% if card.card_open %}is-open{% endif %}">
-    <button type="button" class="uc-head" data-act="toggle-ibeacon" data-key="{{ card.ibeacon_key }}" aria-expanded="{{ card.card_open }}">
-      <i class="p-dot vendor-{{ card.vendor_class }}"></i>
-      <span class="uc-mac mono-num">{{ card.major }}:{{ card.minor }}</span>
-      <span class="meta-chip mono-num">{{ card.mac }}</span>
-      <span class="meta-chip">{{ card.protocol_label }}</span>
-      {% if card.battery != "-" %}
-      <span class="meta-chip mono-num">{{ card.battery }}</span>
+<div class="table-scroll">
+  <table class="data-table ibeacon-table">
+    <colgroup>
+      <col class="ibc-col-mac">
+      <col class="ibc-col-major">
+      <col class="ibc-col-minor">
+      <col class="ibc-col-proto">
+      <col class="ibc-col-batt">
+      <col class="ibc-col-reader">
+      <col class="ibc-col-rate">
+      <col class="ibc-col-seen">
+      <col class="ibc-col-chev">
+    </colgroup>
+    <thead>
+      <tr>
+        <th>MAC Address</th>
+        <th>Major</th>
+        <th>Minor</th>
+        <th>Protocol</th>
+        <th>Battery</th>
+        <th>Reader</th>
+        <th>Rate</th>
+        <th>Seen</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for card in cards %}
+      <tr class="ibeacon-row {% if card.card_open %}is-open{% endif %}" data-act="toggle-ibeacon" data-key="{{ card.ibeacon_key }}">
+        <td>
+          <span class="proto-tag">
+            <i class="p-dot vendor-{{ card.vendor_class }}"></i>
+            <strong class="mono-num">{{ card.mac }}</strong>
+          </span>
+        </td>
+        <td class="mono-num">{{ card.major }}</td>
+        <td class="mono-num">{{ card.minor }}</td>
+        <td>{{ card.protocol_label }}</td>
+        <td class="mono-num">{{ card.battery }}</td>
+        <td>
+          <div class="ibc-reader-cell">
+            <span class="gw-chip mono-num">{{ card.strongest_gateway }}</span>
+            {% if card.extra_scanners > 0 %}
+            <span class="meta-chip mono-num">+{{ card.extra_scanners }}</span>
+            {% endif %}
+          </div>
+        </td>
+        <td class="mono-num">{{ card.rate_label }}</td>
+        <td class="mono-num dim-text">{{ card.last_seen_ago }}</td>
+        <td class="ibc-chev-cell">
+          <button type="button" class="ibc-toggle-btn" aria-expanded="{{ card.card_open }}" aria-label="Expand row">
+            <svg class="ico-sm uc-chev"><use href="#i-chev-down"/></svg>
+          </button>
+        </td>
+      </tr>
+      {% if card.card_open %}
+      <tr class="ibeacon-detail-row">
+        <td colspan="9">
+          <div class="ibeacon-detail-box">
+            <div class="scanner-strip">
+              {% for s in card.sightings %}
+              <div class="scanner-pill {% if s.is_strongest %}is-strongest{% endif %}">
+                <span class="mono-num strong-text">{{ s.gateway_key }}</span>
+                <span class="mono-num rssi-{{ s.rssi_tone }}">{{ s.rssi }} dBm</span>
+                <span class="mono-num dim-text">avg {{ s.avg_rssi }}</span>
+                <span class="mono-num dim-text">{{ s.rate_label }}</span>
+                <span class="mono-num dim-text">{{ s.last_seen_ago }}</span>
+              </div>
+              {% endfor %}
+            </div>
+
+            <dl class="kv-grid">
+              <div class="kv-item">
+                <dt>UUID</dt>
+                <dd class="mono-num">{{ card.uuid }}</dd>
+              </div>
+              <div class="kv-item">
+                <dt>Major</dt>
+                <dd class="mono-num">{{ card.major }}</dd>
+              </div>
+              <div class="kv-item">
+                <dt>Minor</dt>
+                <dd class="mono-num">{{ card.minor }}</dd>
+              </div>
+              <div class="kv-item">
+                <dt>MAC</dt>
+                <dd class="mono-num">{{ card.mac }}</dd>
+              </div>
+              <div class="kv-item">
+                <dt>Protocol</dt>
+                <dd class="mono-num">{{ card.protocol_label }}</dd>
+              </div>
+              <div class="kv-item">
+                <dt>Ranging</dt>
+                <dd class="mono-num">{{ card.ranging }}</dd>
+              </div>
+              <div class="kv-item">
+                <dt>Battery</dt>
+                <dd class="mono-num">{{ card.battery }}</dd>
+              </div>
+            </dl>
+
+            <div class="raw-toolbar">
+              <button type="button" class="btn-secondary btn-xs" data-act="toggle-raw" data-key="{{ card.raw_key }}">
+                {% if card.raw_open %}Hide Raw 44B{% else %}Raw 44B{% endif %}
+              </button>
+            </div>
+            {% if card.raw_open and card.raw_breakdown %}
+              {% set raw = card.raw_breakdown %}
+              {% include "partials/raw44_drawer.html" %}
+            {% endif %}
+          </div>
+        </td>
+      </tr>
       {% endif %}
-      <span class="gw-chip mono-num">{{ card.strongest_gateway }}</span>
-      {% if card.extra_scanners > 0 %}
-      <span class="meta-chip mono-num">+{{ card.extra_scanners }}</span>
+      {% endfor %}
+
+      {% if cards|length == 0 %}
+      <tr>
+        <td colspan="9" class="empty-cell">No unique iBeacons matched current scope or filter.</td>
+      </tr>
       {% endif %}
-      <span class="rssi-meter rssi-{{ card.rssi_tone }}">
-        <span class="rssi-bars bars-{{ card.rssi_bars }}"><i></i><i></i><i></i><i></i></span>
-        <strong class="mono-num">{{ card.rssi }} dBm</strong>
-      </span>
-      <span class="uc-stat mono-num">{{ card.rate_label }}</span>
-      <span class="uc-ago mono-num">{{ card.last_seen_ago }}</span>
-      <svg class="ico-sm uc-chev"><use href="#i-chev-down"/></svg>
-    </button>
-
-    {% if card.card_open %}
-    <div class="uc-body">
-      <div class="scanner-strip">
-        {% for s in card.sightings %}
-        <div class="scanner-pill {% if s.is_strongest %}is-strongest{% endif %}">
-          <span class="mono-num strong-text">{{ s.gateway_key }}</span>
-          <span class="mono-num rssi-{{ s.rssi_tone }}">{{ s.rssi }} dBm</span>
-          <span class="mono-num dim-text">avg {{ s.avg_rssi }}</span>
-          <span class="mono-num dim-text">{{ s.rate_label }}</span>
-          <span class="mono-num dim-text">{{ s.last_seen_ago }}</span>
-        </div>
-        {% endfor %}
-      </div>
-
-      <dl class="kv-grid">
-        <div class="kv-item">
-          <dt>UUID</dt>
-          <dd class="mono-num">{{ card.uuid }}</dd>
-        </div>
-        <div class="kv-item">
-          <dt>Major</dt>
-          <dd class="mono-num">{{ card.major }}</dd>
-        </div>
-        <div class="kv-item">
-          <dt>Minor</dt>
-          <dd class="mono-num">{{ card.minor }}</dd>
-        </div>
-        <div class="kv-item">
-          <dt>MAC</dt>
-          <dd class="mono-num">{{ card.mac }}</dd>
-        </div>
-        <div class="kv-item">
-          <dt>Protocol</dt>
-          <dd class="mono-num">{{ card.protocol_label }}</dd>
-        </div>
-        <div class="kv-item">
-          <dt>Ranging</dt>
-          <dd class="mono-num">{{ card.ranging }}</dd>
-        </div>
-        <div class="kv-item">
-          <dt>Battery</dt>
-          <dd class="mono-num">{{ card.battery }}</dd>
-        </div>
-      </dl>
-
-      <div class="raw-toolbar">
-        <button type="button" class="btn-secondary btn-xs" data-act="toggle-raw" data-key="{{ card.raw_key }}">
-          {% if card.raw_open %}Hide Raw 44B{% else %}Raw 44B{% endif %}
-        </button>
-      </div>
-      {% if card.raw_open and card.raw_breakdown %}
-        {% set raw = card.raw_breakdown %}
-        {% include "partials/raw44_drawer.html" %}
-      {% endif %}
-    </div>
-    {% endif %}
-  </article>
-  {% endfor %}
-
-  {% if cards|length == 0 %}
-  <div class="empty-box">No unique iBeacons matched current scope or filter.</div>
-  {% endif %}
+    </tbody>
+  </table>
 </div>
 
 <div class="pager-bar">
@@ -94,4 +132,3 @@
     <button type="button" class="btn-secondary btn-xs" data-act="page" data-page="{{ current_page + 1 }}" {% if current_page >= total_pages %}disabled{% endif %}>Next</button>
   </div>
 </div>
-

@@ -5,37 +5,55 @@
   <div class="cmd-left" id="commandBarStatus">{{ cmd_status|safe }}</div>
   <div class="cmd-right">
     <button type="button" class="btn-secondary btn-sm" data-act="open-palette" title="Command Palette (Ctrl+K)">
-      <svg class="ico-sm"><use href="#i-search"/></svg>
+      <svg class="ico-sm">
+        <use href="#i-search" />
+      </svg>
       <span>Jump</span>
       <kbd class="kbd-chip">Ctrl+K</kbd>
     </button>
     <button type="button" class="btn-secondary btn-sm" id="filterDrawerOpenBtn" data-act="open-filters">
-      <svg class="ico-sm"><use href="#i-filter"/></svg>
+      <svg class="ico-sm">
+        <use href="#i-filter" />
+      </svg>
       <span>Filter</span>
     </button>
     <div class="dropdown-wrap">
       <button type="button" class="btn-secondary btn-sm" data-act="toggle-export">
-        <svg class="ico-sm"><use href="#i-download"/></svg>
+        <svg class="ico-sm">
+          <use href="#i-download" />
+        </svg>
         <span>Export</span>
-        <svg class="ico-sm"><use href="#i-chev-down"/></svg>
+        <svg class="ico-sm">
+          <use href="#i-chev-down" />
+        </svg>
       </button>
       <div class="dropdown-menu" id="exportMenu" hidden>
-        <a href="/reader/export/beacons.csv" data-export-base="/reader/export/beacons.csv" class="dropdown-item">Export CSV</a>
-        <a href="/reader/export/beacons.xlsx" data-export-base="/reader/export/beacons.xlsx" class="dropdown-item">Export Excel</a>
+        <a href="/reader/export/beacons.csv" data-export-base="/reader/export/beacons.csv" class="dropdown-item">Export
+          CSV</a>
+        <a href="/reader/export/beacons.xlsx" data-export-base="/reader/export/beacons.xlsx"
+          class="dropdown-item">Export Excel</a>
       </div>
     </div>
     <button type="button" class="btn-secondary btn-sm" data-act="reset-view">
-      <svg class="ico-sm"><use href="#i-rotate"/></svg>
+      <svg class="ico-sm">
+        <use href="#i-rotate" />
+      </svg>
       <span>Reset View</span>
     </button>
     <button type="button" class="btn-icon" data-act="toggle-theme" aria-label="Toggle Theme" title="Toggle Theme">
-      <svg class="ico theme-ico-dark"><use href="#i-sun"/></svg>
-      <svg class="ico theme-ico-light"><use href="#i-moon"/></svg>
+      <svg class="ico theme-ico-dark">
+        <use href="#i-sun" />
+      </svg>
+      <svg class="ico theme-ico-light">
+        <use href="#i-moon" />
+      </svg>
     </button>
   </div>
 </header>
 
-<div class="page-stack" id="telemetryViewConfig" data-ws-endpoint="/ws/reader-telemetry" data-filter-apply="/reader/filters/apply" data-filter-reset="/reader/filters/reset" data-overlay-default="All Readers" data-rssi-empty="Select Major:Minor or wait for incoming reader frames">
+<div class="page-stack" id="telemetryViewConfig" data-ws-endpoint="/ws/reader-telemetry"
+  data-filter-apply="/reader/filters/apply" data-filter-reset="/reader/filters/reset" data-overlay-default="All Readers"
+  data-rssi-empty="Select Major:Minor or wait for incoming reader frames">
   <section id="kpiGrid" class="kpi-section">{{ kpi_grid|safe }}</section>
 
   <section class="charts-grid">
@@ -47,7 +65,6 @@
         <div class="chart-legend">
           <span class="legend-item"><i class="lg-dot lg-total"></i>Total pps</span>
           <span class="lg-item legend-item"><i class="lg-dot lg-acc"></i>Accepted pps</span>
-          <span class="legend-item"><i class="lg-dot lg-drop"></i>Dropped pps</span>
         </div>
       </div>
       <div class="canvas-wrap">
@@ -61,7 +78,9 @@
         <div class="rssi-controls-left">
           <h2 class="panel-title">Multi-Reader RSSI Overlay</h2>
           <div class="combobox-wrap" id="macComboboxWrap">
-            <input type="text" id="macSearchInput" class="combobox-input mono-num" placeholder="Select Major:Minor..." autocomplete="off">
+            <input type="text" id="macSearchInput" class="combobox-input mono-num" placeholder="Select Major:Minor..."
+              autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false"
+              data-gramm="false">
             <div class="combobox-list" id="macOptions" hidden>{{ mac_options|safe }}</div>
           </div>
         </div>
@@ -70,7 +89,8 @@
             <button type="button" class="seg-btn" data-act="rssi-window" data-win="10">10s</button>
             <button type="button" class="seg-btn is-active" data-act="rssi-window" data-win="60">60s</button>
           </div>
-          <button type="button" class="seg-btn is-active" id="rssiOverlayToggle" data-act="rssi-overlay">All Readers</button>
+          <button type="button" class="seg-btn is-active" id="rssiOverlayToggle" data-act="rssi-overlay">All
+            Readers</button>
         </div>
       </div>
       <div class="rssi-meta-strip" id="rssiStatsStrip">
@@ -89,13 +109,17 @@
     <div class="inspector-toolbar">
       <div class="tab-bar" role="tablist" aria-label="Reader Telemetry Inspector">
         <button type="button" class="tab-btn" role="tab" data-tab="fifo" aria-selected="false">FIFO Stream</button>
-        <button type="button" class="tab-btn is-active" role="tab" data-tab="unique" aria-selected="true">Unique iBeacons</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="dropped" aria-selected="false">Dropped Data</button>
+        <button type="button" class="tab-btn is-active" role="tab" data-tab="unique" aria-selected="true">Unique
+          iBeacons</button>
         <button type="button" class="tab-btn" role="tab" data-tab="readers" aria-selected="false">Readers</button>
       </div>
       <div class="inspector-search">
-        <svg class="ico-sm search-ico"><use href="#i-search"/></svg>
-        <input type="search" id="inspectorSearchInput" class="search-input mono-num" placeholder="Search reader, major, minor..." autocomplete="off">
+        <svg class="ico-sm search-ico">
+          <use href="#i-search" />
+        </svg>
+        <input type="search" id="inspectorSearchInput" class="search-input mono-num"
+          placeholder="Search reader, major, minor..." autocomplete="off" spellcheck="false" autocorrect="off"
+          autocapitalize="off" data-ms-editor="false" data-gramm="false">
       </div>
     </div>
 
@@ -107,20 +131,27 @@
   <aside class="slide-drawer" role="dialog" aria-modal="true" aria-label="Reader Filter Rules">
     <div class="drawer-head">
       <h2 class="panel-title">Reader Filter Rules</h2>
-      <button type="button" class="btn-icon" data-act="close-filters" aria-label="Close"><svg class="ico-sm"><use href="#i-x"/></svg></button>
+      <button type="button" class="btn-icon" data-act="close-filters" aria-label="Close"><svg class="ico-sm">
+          <use href="#i-x" />
+        </svg></button>
     </div>
     <form id="filterForm" class="drawer-body" data-mode="reader">
       <div class="field-group">
         <label for="f_rssi_min" class="field-label">Minimum RSSI Threshold (dBm)</label>
-        <input id="f_rssi_min" name="rssi_min" type="number" min="-120" max="0" value="{{ filter_rssi_min }}" class="text-input mono-num">
+        <input id="f_rssi_min" name="rssi_min" type="number" min="-120" max="0" value="{{ filter_rssi_min }}"
+          class="text-input mono-num">
       </div>
       <div class="field-group">
         <label for="f_majors" class="field-label">Allowed Majors (comma-separated)</label>
-        <input id="f_majors" name="majors" type="text" value="{{ filter_majors }}" class="text-input mono-num" placeholder="800,1001">
+        <input id="f_majors" name="majors" type="text" value="{{ filter_majors }}" class="text-input mono-num"
+          placeholder="800,1001" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false"
+          data-gramm="false">
       </div>
       <div class="field-group">
         <label for="f_minors" class="field-label">Allowed Minors (comma-separated)</label>
-        <input id="f_minors" name="minors" type="text" value="{{ filter_minors }}" class="text-input mono-num" placeholder="652,100">
+        <input id="f_minors" name="minors" type="text" value="{{ filter_minors }}" class="text-input mono-num"
+          placeholder="652,100" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false"
+          data-gramm="false">
       </div>
 
       <div class="drawer-actions">
@@ -132,4 +163,3 @@
 
 <script id="initialPerfData" type="application/json">{{ initial_perf|safe }}</script>
 {% endblock %}
-

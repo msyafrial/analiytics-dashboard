@@ -551,24 +551,26 @@ impl GatewayFleet {
             .unwrap_or(0)
     }
 
-    pub fn drop_snapshot(&self, key: Option<&GatewayKey>, now_ms: u64) -> [u64; 8] {
-        match key {
-            Some(k) => self
-                .gateways
-                .get(k)
-                .map(|g| g.drops.window_60s_snapshot(now_ms))
-                .unwrap_or([0; 8]),
-            None => {
-                let mut sum = [0u64; 8];
-                for entry in self.gateways.iter() {
-                    let s = entry.drops.window_60s_snapshot(now_ms);
-                    for (acc, v) in sum.iter_mut().zip(s.iter()) {
-                        *acc = acc.saturating_add(*v);
-                    }
+    pub fn drop_snapshot(&self, scope: &[GatewayKey], now_ms: u64) -> [u64; 8] {
+        let mut sum = [0u64; 8];
+        if scope.is_empty() {
+            for entry in self.gateways.iter() {
+                let s = entry.drops.window_60s_snapshot(now_ms);
+                for (acc, v) in sum.iter_mut().zip(s.iter()) {
+                    *acc = acc.saturating_add(*v);
                 }
-                sum
+            }
+            return sum;
+        }
+        for key in scope {
+            if let Some(g) = self.gateways.get(key) {
+                let s = g.drops.window_60s_snapshot(now_ms);
+                for (acc, v) in sum.iter_mut().zip(s.iter()) {
+                    *acc = acc.saturating_add(*v);
+                }
             }
         }
+        sum
     }
 
     fn enqueue_sync(&self, update: GatewayDiscoveryUpdate) {

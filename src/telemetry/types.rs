@@ -88,6 +88,10 @@ impl fmt::Display for GatewayKey {
     }
 }
 
+pub fn scope_matches(scope: &[GatewayKey], key: &GatewayKey) -> bool {
+    scope.is_empty() || scope.contains(key)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MacAddress(pub [u8; 6]);
 

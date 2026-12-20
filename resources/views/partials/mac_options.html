@@ -1,8 +1,6 @@
 {% for opt in options %}
 <button type="button" class="combobox-item {% if selected_mac == opt[0] %}is-selected{% endif %}" data-act="select-mac" data-mac="{{ opt[0] }}">
   <span class="mono-num strong-text">{{ opt[0] }}</span>
-  <span class="dim-text">{{ opt[1] }}</span>
-  <span class="mono-num dim-text">{{ opt[2] }} dBm</span>
 </button>
 {% endfor %}
 {% if options|length == 0 %}

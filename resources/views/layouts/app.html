@@ -9,7 +9,7 @@
   <script nonce="{{ csp_nonce() }}">
     (function(){try{if(localStorage.getItem('cb_theme')==='light'){document.documentElement.setAttribute('data-theme','light');}}catch(e){}})();
   </script>
-  <link rel="stylesheet" href="/build/app.css">
+  <link rel="stylesheet" href="/build/app.css?v={{ asset_ver|default('1') }}">
 </head>
 <body class="app-body">
   {% include "partials.icon_sprite" %}
@@ -97,14 +97,14 @@
     <div class="palette-dialog" role="dialog" aria-modal="true" aria-label="Command Palette">
       <div class="palette-head">
         <svg class="ico"><use href="#i-search"/></svg>
-        <input type="text" id="cmdPaletteInput" class="palette-input" placeholder="Switch gateway, tab, or export..." autocomplete="off">
+        <input type="text" id="cmdPaletteInput" class="palette-input" placeholder="Switch gateway, tab, or export..." autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
         <kbd class="kbd-chip">ESC</kbd>
       </div>
       <div class="palette-list" id="cmdPaletteList"></div>
     </div>
   </div>
 
-  <script type="module" src="/build/app.js" nonce="{{ csp_nonce() }}"></script>
+  <script type="module" src="/build/app.js?v={{ asset_ver|default('1') }}" nonce="{{ csp_nonce() }}"></script>
 </body>
 </html>
 

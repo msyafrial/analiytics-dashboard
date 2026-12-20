@@ -115,7 +115,7 @@ async fn stress_10k_packets_per_sec_multi_gateway_attribution() {
     );
     assert_eq!(runtime.fleet.count_total(), 6);
     assert!(
-        runtime.registry.unique_count(None) <= 64,
+        runtime.registry.unique_count(&[]) <= 64,
         "tiered LRU cap enforced"
     );
 
@@ -124,9 +124,7 @@ async fn stress_10k_packets_per_sec_multi_gateway_attribution() {
         .tick_1hz(&runtime.fleet, &runtime.registry, now_ms + 1000);
 
     let shared_mac = MacAddress([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01]);
-    let series = runtime
-        .registry
-        .build_rssi_series(shared_mac, 60, None, true);
+    let series = runtime.registry.build_rssi_series(shared_mac, 60, &[]);
     assert!(
         series.curves.len() >= 2,
         "multi-scanner RSSI overlay tracks multiple gateways"
@@ -416,4 +414,116 @@ async fn http_auth_rbac_cswsh_and_csv_sanitization(app: Application) -> laravel:
         .assert_ok();
 
     Ok(())
+}
+
+#[tokio::test]
+async fn mqtt_on_demand_connects_on_first_client_and_disconnects_after_idle() {
+    use app::config::MqttScheme;
+    use app::telemetry::broadcaster::TelemetryBroadcaster;
+    use app::telemetry::mqtt_client::BrokerRuntimeConfig;
+    use app::telemetry::supervisor::MqttSupervisor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:1883")
+        .await
+        .expect("bind mock mqtt");
+    let port = listener.local_addr().expect("addr").port();
+    let connect_count = Arc::new(AtomicUsize::new(0));
+    let cnt_srv = Arc::clone(&connect_count);
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let cnt_conn = Arc::clone(&cnt_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    cnt_conn.fetch_add(1, Ordering::AcqRel);
+                    let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]).await;
+                    let mut sink = [0u8; 256];
+                    while let Ok(r) = sock.read(&mut sink).await {
+                        if r == 0 {
+                            break;
+                        }
+                        if (sink[0] >> 4) == 8 && r >= 4 {
+                            let _ = sock.write_all(&[0x90, 0x03, sink[2], sink[3], 0x00]).await;
+                        } else if (sink[0] >> 4) == 12 {
+                            let _ = sock.write_all(&[0xd0, 0x00]).await;
+                        } else if (sink[0] >> 4) == 14 {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let runtime = TelemetryRuntime::build(test_app_config()).expect("runtime");
+    let supervisor = MqttSupervisor::new(
+        Arc::clone(&runtime.worker_pool),
+        Arc::clone(&runtime.allowed_prefixes),
+        Arc::clone(&runtime.aggregator),
+        true,
+        Duration::from_millis(800),
+    );
+    supervisor.start();
+    let broadcaster = TelemetryBroadcaster::new(150, 500, 5, Arc::clone(&supervisor));
+
+    let broker_cfg = BrokerRuntimeConfig {
+        broker_id: 1,
+        name: String::from("Mock"),
+        scheme: MqttScheme::Mqtt,
+        host: String::from("127.0.0.1"),
+        port,
+        prefixes: vec![TopicPrefix::parse("ar").expect("ar")],
+        username: None,
+        password: None,
+        tls_verify: false,
+        ca_cert_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        keepalive_sec: 30,
+        clean_session: true,
+        client_id_prefix: String::from("cb_test"),
+        max_packet_bytes: 16_384,
+        qos: 1,
+        reconnect_min_ms: 500,
+        reconnect_max_ms: 2000,
+        allow_localhost: true,
+        reader_policy: runtime.config.reader_topic_policy(),
+    };
+
+    supervisor.activate(Some(broker_cfg)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(supervisor.is_idle_standby());
+    assert_eq!(runtime.aggregator.broker_label(), "Idle (No Web Clients)");
+    assert_eq!(connect_count.load(Ordering::Acquire), 0);
+
+    assert!(broadcaster.try_acquire_slot(1));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while connect_count.load(Ordering::Acquire) < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!supervisor.is_idle_standby());
+    assert_eq!(
+        connect_count.load(Ordering::Acquire),
+        1,
+        "broker_label={}",
+        runtime.aggregator.broker_label()
+    );
+
+    broadcaster.release_slot(1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(broadcaster.try_acquire_slot(1));
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert!(!supervisor.is_idle_standby());
+    assert_eq!(connect_count.load(Ordering::Acquire), 1);
+
+    broadcaster.release_slot(1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(supervisor.is_idle_standby());
+    assert_eq!(runtime.aggregator.broker_label(), "Idle (No Web Clients)");
+
+    srv.abort();
 }

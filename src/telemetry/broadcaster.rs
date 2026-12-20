@@ -16,6 +16,8 @@ use tokio::time::{Duration, Instant};
 
 pub struct TelemetryBroadcaster {
     active_per_user: dashmap::DashMap<i64, AtomicUsize, ahash::RandomState>,
+    active_total: AtomicUsize,
+    supervisor: Arc<MqttSupervisor>,
     toast_tx: tokio::sync::broadcast::Sender<String>,
     min_tick_ms: u64,
     max_tick_ms: u64,
@@ -23,10 +25,17 @@ pub struct TelemetryBroadcaster {
 }
 
 impl TelemetryBroadcaster {
-    pub fn new(min_tick_ms: u64, max_tick_ms: u64, max_conn_per_user: usize) -> Self {
+    pub fn new(
+        min_tick_ms: u64,
+        max_tick_ms: u64,
+        max_conn_per_user: usize,
+        supervisor: Arc<MqttSupervisor>,
+    ) -> Self {
         let (toast_tx, _) = tokio::sync::broadcast::channel(64);
         Self {
             active_per_user: dashmap::DashMap::with_hasher(ahash::RandomState::new()),
+            active_total: AtomicUsize::new(0),
+            supervisor,
             toast_tx,
             min_tick_ms: min_tick_ms.clamp(50, 1000),
             max_tick_ms: max_tick_ms.clamp(150, 2000),
@@ -44,6 +53,10 @@ impl TelemetryBroadcaster {
             entry.fetch_sub(1, Ordering::AcqRel);
             return false;
         }
+        let prev_total = self.active_total.fetch_add(1, Ordering::AcqRel);
+        if prev_total == 0 {
+            self.supervisor.notify_web_clients(true);
+        }
         true
     }
 
@@ -51,6 +64,14 @@ impl TelemetryBroadcaster {
         if let Some(entry) = self.active_per_user.get(&user_id) {
             entry.fetch_sub(1, Ordering::AcqRel);
         }
+        let prev_total = self.active_total.fetch_sub(1, Ordering::AcqRel);
+        if prev_total == 1 {
+            self.supervisor.notify_web_clients(false);
+        }
+    }
+
+    pub fn active_client_count(&self) -> usize {
+        self.active_total.load(Ordering::Acquire)
     }
 
     pub fn push_toast(&self, level: &str, message: &str) {

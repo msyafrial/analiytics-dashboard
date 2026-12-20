@@ -85,12 +85,15 @@ impl TelemetryRuntime {
             Arc::clone(&worker_pool),
             Arc::clone(&allowed_prefixes),
             Arc::clone(&aggregator),
+            config.mqtt_on_demand,
+            std::time::Duration::from_secs(config.mqtt_idle_disconnect_sec),
         );
         let ssr = Arc::new(SsrPartialEngine::new(views_path));
         let broadcaster = Arc::new(TelemetryBroadcaster::new(
             config.telemetry_ws_tick_min_ms,
             config.telemetry_ws_tick_max_ms,
             config.telemetry_ws_max_conn_per_user,
+            Arc::clone(&supervisor),
         ));
 
         let rt = Arc::new(Self {
@@ -161,9 +164,14 @@ pub fn configure_app(
         ("SESSION_SAME_SITE", cfg.session_same_site.clone()),
     ];
 
+    let asset_ver = compute_asset_version();
+
     Ok(Application::configure()
         .with_envs(envs)
         .with_migrations(migrations())
+        .with_views(move |views, _| {
+            views.share("asset_ver", asset_ver);
+        })
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<User>>();
             auth.discover("app");
@@ -389,6 +397,20 @@ async fn flush_gateway_updates(batch: Vec<GatewayDiscoveryUpdate>, fleet: &Gatew
             fleet.set_db_id(&upd.key, created.id, None, None);
         }
     }
+}
+
+fn compute_asset_version() -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in [
+        include_bytes!("../public/build/app.css").as_slice(),
+        include_bytes!("../public/build/app.js").as_slice(),
+    ] {
+        for &b in chunk {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{:012x}", hash & 0xffff_ffff_ffff)
 }
 
 fn views_dir_path() -> std::path::PathBuf {

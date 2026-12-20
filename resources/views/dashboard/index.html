@@ -47,7 +47,6 @@
         <div class="chart-legend">
           <span class="legend-item"><i class="lg-dot lg-total"></i>Total pps</span>
           <span class="lg-item legend-item"><i class="lg-dot lg-acc"></i>Accepted pps</span>
-          <span class="legend-item"><i class="lg-dot lg-drop"></i>Dropped pps</span>
         </div>
       </div>
       <div class="canvas-wrap">
@@ -61,7 +60,7 @@
         <div class="rssi-controls-left">
           <h2 class="panel-title">Multi-Scanner RSSI Overlay</h2>
           <div class="combobox-wrap" id="macComboboxWrap">
-            <input type="text" id="macSearchInput" class="combobox-input mono-num" placeholder="Select MAC..." autocomplete="off">
+            <input type="text" id="macSearchInput" class="combobox-input mono-num" placeholder="Select MAC..." autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
             <div class="combobox-list" id="macOptions" hidden>{{ mac_options|safe }}</div>
           </div>
         </div>
@@ -70,7 +69,6 @@
             <button type="button" class="seg-btn" data-act="rssi-window" data-win="10">10s</button>
             <button type="button" class="seg-btn is-active" data-act="rssi-window" data-win="60">60s</button>
           </div>
-          <button type="button" class="seg-btn is-active" id="rssiOverlayToggle" data-act="rssi-overlay">All Scanners</button>
         </div>
       </div>
       <div class="rssi-meta-strip" id="rssiStatsStrip">
@@ -91,12 +89,11 @@
         <button type="button" class="tab-btn" role="tab" data-tab="fifo" aria-selected="false">FIFO Stream</button>
         <button type="button" class="tab-btn is-active" role="tab" data-tab="unique" aria-selected="true">Unique Beacons</button>
         <button type="button" class="tab-btn" role="tab" data-tab="ibeacon" aria-selected="false">Unique iBeacons</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="dropped" aria-selected="false">Dropped Data</button>
         <button type="button" class="tab-btn" role="tab" data-tab="gateways" aria-selected="false">Gateways</button>
       </div>
       <div class="inspector-search">
         <svg class="ico-sm search-ico"><use href="#i-search"/></svg>
-        <input type="search" id="inspectorSearchInput" class="search-input mono-num" placeholder="Search MAC, gateway, UUID, protocol..." autocomplete="off">
+        <input type="search" id="inspectorSearchInput" class="search-input mono-num" placeholder="Search MAC, gateway, UUID, protocol..." autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
       </div>
     </div>
 
@@ -117,11 +114,11 @@
       </div>
       <div class="field-group">
         <label for="f_uuid" class="field-label">UUID Filter (Optional)</label>
-        <input id="f_uuid" name="uuid" type="text" value="{{ filter_uuid }}" class="text-input mono-num" placeholder="FDA50693-A4E2-4FB1-AFCF-C6EB07647825">
+        <input id="f_uuid" name="uuid" type="text" value="{{ filter_uuid }}" class="text-input mono-num" placeholder="FDA50693-A4E2-4FB1-AFCF-C6EB07647825" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
       </div>
       <div class="field-group">
         <label for="f_majors" class="field-label">Allowed Majors (comma-separated)</label>
-        <input id="f_majors" name="majors" type="text" value="{{ filter_majors }}" class="text-input mono-num" placeholder="10001,2000">
+        <input id="f_majors" name="majors" type="text" value="{{ filter_majors }}" class="text-input mono-num" placeholder="10001,2000" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
       </div>
       <div class="field-group">
         <label for="f_max_drift" class="field-label">Max Packet TTL Drift (seconds)</label>

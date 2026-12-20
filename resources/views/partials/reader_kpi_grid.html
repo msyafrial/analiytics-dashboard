@@ -19,10 +19,6 @@
     <span class="kpi-label">Avg RSSI</span>
     <strong class="kpi-val mono-num">{{ kpi.avg_rssi }}</strong>
   </article>
-  <article class="kpi-card">
-    <span class="kpi-label">Dropped (60s)</span>
-    <strong class="kpi-val mono-num {% if kpi.dropped_60s > 0 %}tone-bad{% endif %}">{{ kpi.dropped_60s|format_num }}</strong>
-  </article>
 </div>
 
 <div class="session-ribbon">

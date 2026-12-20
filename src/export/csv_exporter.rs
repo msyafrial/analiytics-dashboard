@@ -14,23 +14,23 @@ use std::sync::Arc;
 
 pub fn stream_beacons_csv(
     registry: Arc<BeaconRegistry>,
-    scope: Option<GatewayKey>,
+    scope: Vec<GatewayKey>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
     let now_ms = current_epoch_ms();
-    let snapshot = registry.export_snapshot(scope.as_ref());
+    let snapshot = registry.export_snapshot(&scope);
     let header = Bytes::from_static(
         b"timestamp_iso,topic_prefix,strongest_gateway_id,gateway_count,mac,protocol,rssi_dbm,rate_ppm_60s,uuid_or_namespace,major,minor,summary,raw_44b_hex\n",
     );
 
     let chunks = std::iter::once(Ok(header)).chain(snapshot.into_iter().map(move |entry| {
-        let line = format_csv_row(&entry, scope.as_ref(), now_ms);
+        let line = format_csv_row(&entry, &scope, now_ms);
         Ok(Bytes::from(line))
     }));
 
     stream::iter(chunks)
 }
 
-fn format_csv_row(entry: &UniqueBeaconEntry, scope: Option<&GatewayKey>, now_ms: u64) -> Vec<u8> {
+fn format_csv_row(entry: &UniqueBeaconEntry, scope: &[GatewayKey], now_ms: u64) -> Vec<u8> {
     let mut wtr = csv::WriterBuilder::new()
         .has_headers(false)
         .from_writer(Vec::with_capacity(256));
@@ -40,23 +40,26 @@ fn format_csv_row(entry: &UniqueBeaconEntry, scope: Option<&GatewayKey>, now_ms:
         .unwrap_or_else(|| String::from("-"));
 
     let rate_ppm = entry_rate_ppm(entry, scope, now_ms);
-    let (prefix, gw_id, rssi) = match scope {
-        Some(k) => {
-            if let Some(s) = entry.by_gateway.get(k) {
-                (k.prefix.as_str(), k.device_id.as_str(), s.last_rssi)
-            } else {
-                (
-                    entry.strongest_gateway.prefix.as_str(),
-                    entry.strongest_gateway.device_id.as_str(),
-                    entry.best_active_rssi,
-                )
-            }
-        }
-        None => (
+    let best_in_scope = if scope.is_empty() {
+        None
+    } else {
+        scope
+            .iter()
+            .filter_map(|k| entry.by_gateway.get(k))
+            .max_by_key(|s| s.last_rssi)
+    };
+    let (prefix, gw_id, rssi) = if let Some(s) = best_in_scope {
+        (
+            s.gateway_key.prefix.as_str(),
+            s.gateway_key.device_id.as_str(),
+            s.last_rssi,
+        )
+    } else {
+        (
             entry.strongest_gateway.prefix.as_str(),
             entry.strongest_gateway.device_id.as_str(),
             entry.best_active_rssi,
-        ),
+        )
     };
 
     let primary_slot = entry.slots.last();

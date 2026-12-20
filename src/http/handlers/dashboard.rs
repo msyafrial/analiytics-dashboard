@@ -41,7 +41,7 @@ pub async fn index(
         .unwrap_or_default();
     let inspector_body = fragments.get("inspector_body").cloned().unwrap_or_default();
     let mac_options = fragments.get("mac_options").cloned().unwrap_or_default();
-    let initial_perf = serde_json::to_string(&runtime.aggregator.perf_series(None))
+    let initial_perf = serde_json::to_string(&runtime.aggregator.perf_series(&[]))
         .unwrap_or_else(|_| "[]".to_owned());
 
     let majors_csv = rules

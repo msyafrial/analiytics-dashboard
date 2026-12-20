@@ -124,7 +124,6 @@ export class PerfChartCanvas {
     const border = style.getPropertyValue('--border-hairline').trim() || 'rgba(148,163,184,0.16)';
     const accent = style.getPropertyValue('--accent').trim() || '#0EA5E9';
     const good = style.getPropertyValue('--good').trim() || '#10B981';
-    const bad = style.getPropertyValue('--bad').trim() || '#F43F5E';
     const crosshairCol = isLight ? 'rgba(15, 23, 42, 0.32)' : 'rgba(255, 255, 255, 0.36)';
     const dotStroke = isLight ? '#ffffff' : '#0f172a';
 
@@ -181,7 +180,6 @@ export class PerfChartCanvas {
 
     this.drawLine(ctx, padL, padT, cw, ch, maxVal, accent, 'rgba(14, 165, 233, 0.14)', (p) => p.total_pps);
     this.drawLine(ctx, padL, padT, cw, ch, maxVal, good, 'rgba(16, 185, 129, 0.10)', (p) => p.accepted_pps);
-    this.drawLine(ctx, padL, padT, cw, ch, maxVal, bad, 'rgba(244, 63, 94, 0.10)', (p) => p.dropped_pps);
 
     const totalPoints = 60;
     const n = Math.min(this.points.length, totalPoints);
@@ -203,7 +201,6 @@ export class PerfChartCanvas {
       for (const [val, color] of [
         [pt.total_pps, accent],
         [pt.accepted_pps, good],
-        [pt.dropped_pps, bad],
       ] as Array<[number, string]>) {
         const hy = padT + ch - (Math.min(val, maxVal) / maxVal) * ch;
         ctx.beginPath();
@@ -258,7 +255,6 @@ export class PerfChartCanvas {
         `<div class="chart-tooltip-head">${agoLabel}</div>`,
         `<div class="chart-tooltip-row"><span style="color:#0EA5E9">Total</span><strong class="mono-num">${pt.total_pps} pps</strong></div>`,
         `<div class="chart-tooltip-row"><span style="color:#10B981">Accepted</span><strong class="mono-num">${pt.accepted_pps} pps (${accPct})</strong></div>`,
-        `<div class="chart-tooltip-row"><span style="color:#F43F5E">Dropped</span><strong class="mono-num">${pt.dropped_pps} pps</strong></div>`,
         `<div class="chart-tooltip-row"><span>Active</span><strong class="mono-num">${pt.unique_macs}</strong></div>`,
       ].join('');
       const posX = mouseX + 14 + 185 > rect.width ? Math.max(8, mouseX - 194) : mouseX + 14;

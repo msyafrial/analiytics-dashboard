@@ -11,7 +11,7 @@ use rust_xlsxwriter::{Format, Workbook};
 pub fn build_telemetry_workbook(
     fleet: &GatewayFleet,
     registry: &BeaconRegistry,
-    scope: Option<&GatewayKey>,
+    scope: &[GatewayKey],
     target_mac: Option<MacAddress>,
     window_sec: u8,
 ) -> Result<Vec<u8>, String> {
@@ -163,7 +163,7 @@ fn write_beacons_sheet(
     wb: &mut Workbook,
     header_fmt: &Format,
     registry: &BeaconRegistry,
-    scope: Option<&GatewayKey>,
+    scope: &[GatewayKey],
 ) -> Result<(), String> {
     let ws = wb.add_worksheet();
     let _ = ws.set_name("Unique Beacons");
@@ -289,9 +289,9 @@ fn write_rssi_sheet(
     registry: &BeaconRegistry,
     mac: MacAddress,
     window_sec: u8,
-    scope: Option<&GatewayKey>,
+    scope: &[GatewayKey],
 ) -> Result<(), String> {
-    let series = registry.build_rssi_series(mac, window_sec, scope, true);
+    let series = registry.build_rssi_series(mac, window_sec, scope);
     let ws = wb.add_worksheet();
     let _ = ws.set_name("RSSI Telemetry");
     let headers = ["Beacon MAC", "Gateway", "Timestamp ISO", "RSSI (dBm)"];

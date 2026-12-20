@@ -36,7 +36,7 @@ impl InspectorTab {
 
 #[derive(Clone, Debug)]
 pub struct ViewportSubscription {
-    pub scope: Option<GatewayKey>,
+    pub scopes: Vec<GatewayKey>,
     pub active_tab: InspectorTab,
     pub search_query: CompactString,
     pub unique_page: u32,
@@ -48,7 +48,6 @@ pub struct ViewportSubscription {
     pub rssi_mac: Option<MacAddress>,
     pub rssi_user_cleared: bool,
     pub rssi_window_sec: u8,
-    pub rssi_overlay_all: bool,
     pub mac_combobox_query: CompactString,
     pub is_admin: bool,
 }
@@ -56,7 +55,7 @@ pub struct ViewportSubscription {
 impl ViewportSubscription {
     pub fn new(is_admin: bool) -> Self {
         Self {
-            scope: None,
+            scopes: Vec::new(),
             active_tab: InspectorTab::Unique,
             search_query: CompactString::const_new(""),
             unique_page: 1,
@@ -68,14 +67,13 @@ impl ViewportSubscription {
             rssi_mac: None,
             rssi_user_cleared: false,
             rssi_window_sec: 60,
-            rssi_overlay_all: true,
             mac_combobox_query: CompactString::const_new(""),
             is_admin,
         }
     }
 
     pub fn sync_pinned_mac(&mut self, registry: &BeaconRegistry) {
-        let scope_ref = self.scope.as_ref();
+        let scope_ref = self.scopes.as_slice();
         if let Some(mac) = self.rssi_mac
             && !registry.contains_mac_in_scope(mac, scope_ref)
         {
@@ -87,8 +85,20 @@ impl ViewportSubscription {
     }
 
     pub fn apply_intent(&mut self, intent: ViewportIntent) {
-        if let Some(scope_raw) = intent.scope {
-            self.scope = parse_scope_key(&scope_raw);
+        if let Some(raw_list) = intent.scopes {
+            let mut next = Vec::new();
+            for item in raw_list {
+                for key in parse_scope_keys(&item) {
+                    next.push(key);
+                }
+            }
+            next.sort();
+            next.dedup();
+            self.scopes = next;
+            self.unique_page = 1;
+            self.rssi_user_cleared = false;
+        } else if let Some(scope_raw) = intent.scope {
+            self.scopes = parse_scope_keys(&scope_raw);
             self.unique_page = 1;
             self.rssi_user_cleared = false;
         }
@@ -144,9 +154,6 @@ impl ViewportSubscription {
         if let Some(win) = intent.rssi_window_sec {
             self.rssi_window_sec = if win <= 10 { 10 } else { 60 };
         }
-        if let Some(overlay) = intent.rssi_overlay_all {
-            self.rssi_overlay_all = overlay;
-        }
         if let Some(mq) = intent.mac_combobox_query {
             self.mac_combobox_query = CompactString::from(mq.trim());
         }
@@ -156,6 +163,7 @@ impl ViewportSubscription {
 #[derive(Clone, Debug, Deserialize)]
 pub struct ViewportIntent {
     pub scope: Option<String>,
+    pub scopes: Option<Vec<String>>,
     pub active_tab: Option<InspectorTab>,
     pub search_query: Option<String>,
     pub unique_page: Option<u32>,
@@ -166,7 +174,6 @@ pub struct ViewportIntent {
     pub toggle_raw: Option<String>,
     pub rssi_mac: Option<String>,
     pub rssi_window_sec: Option<u8>,
-    pub rssi_overlay_all: Option<bool>,
     pub mac_combobox_query: Option<String>,
 }
 
@@ -296,28 +303,72 @@ impl SsrPartialEngine {
         prev_hashes: &mut HashMap<&'static str, u64>,
     ) -> TelemetryDeltaPayload {
         let now_ms = current_epoch_ms();
-        let scope_ref = sub.scope.as_ref();
-        let active_scope = scope_ref
+        let scope_ref = sub.scopes.as_slice();
+        let selected_scopes: Vec<String> = scope_ref
+            .iter()
             .map(|k| k.composite().to_string())
-            .unwrap_or_else(|| String::from("all"));
+            .collect();
+        let active_scope = if selected_scopes.is_empty() {
+            String::from("all")
+        } else {
+            selected_scopes.join(",")
+        };
 
         let mut fragments = HashMap::new();
         let gateways = fleet.list_summaries(now_ms);
         let kpi = aggregator.kpi_snapshot(fleet, registry, scope_ref, now_ms);
+        let scope_summary = match selected_scopes.as_slice() {
+            [] => format!(
+                "All Gateways ({}/{})",
+                kpi.active_gateways, kpi.total_gateways
+            ),
+            [single] => gateways
+                .iter()
+                .find(|g| &g.key == single)
+                .map(|g| g.display_name.clone())
+                .unwrap_or_else(|| single.clone()),
+            many => format!("{} Gateways", many.len()),
+        };
 
-        let cmd_html = self.render_tpl(
-            "partials/command_bar_status.html",
-            minijinja::context! {
-                broker_connected => aggregator.is_broker_connected(),
-                broker_label => aggregator.broker_label(),
-                prefixes_label => supervisor.current_prefixes_label(),
-                active_scope => &active_scope,
-                gateways => &gateways,
-                online_count => kpi.active_gateways,
-                total_gateways => kpi.total_gateways,
-            },
-        );
-        self.insert_if_changed("command_bar_status", cmd_html, prev_hashes, &mut fragments);
+        let broker_connected = aggregator.is_broker_connected();
+        let broker_label = aggregator.broker_label();
+        let prefixes_label = supervisor.current_prefixes_label();
+        let fleet_online = fleet.count_online();
+        let fleet_total = fleet.count_total();
+        let cmd_struct_hash = self.hasher.hash_one((
+            broker_connected,
+            &broker_label,
+            &prefixes_label,
+            &active_scope,
+            fleet_online,
+            fleet_total,
+            gateways.len(),
+        ));
+        let cmd_interval_ms = if gateways.len() > 50 { 5_000 } else { 3_000 };
+        let cmd_bucket = now_ms / cmd_interval_ms;
+        let cmd_due = prev_hashes.get("command_bar_status").is_none()
+            || prev_hashes.get("cmd_bar_struct").copied() != Some(cmd_struct_hash)
+            || prev_hashes.get("cmd_bar_bucket").copied() != Some(cmd_bucket);
+
+        if cmd_due {
+            prev_hashes.insert("cmd_bar_struct", cmd_struct_hash);
+            prev_hashes.insert("cmd_bar_bucket", cmd_bucket);
+            let cmd_html = self.render_tpl(
+                "partials/command_bar_status.html",
+                minijinja::context! {
+                    broker_connected => broker_connected,
+                    broker_label => &broker_label,
+                    prefixes_label => &prefixes_label,
+                    active_scope => &active_scope,
+                    selected_scopes => &selected_scopes,
+                    scope_summary => &scope_summary,
+                    gateways => &gateways,
+                    online_count => fleet_online,
+                    total_gateways => fleet_total,
+                },
+            );
+            self.insert_if_changed("command_bar_status", cmd_html, prev_hashes, &mut fragments);
+        }
 
         let kpi_html = self.render_tpl(
             "partials/kpi_grid.html",
@@ -372,9 +423,8 @@ impl SsrPartialEngine {
         let target_rssi_mac = sub
             .rssi_mac
             .or_else(|| MacAddress::parse(&selected_mac_str).ok());
-        let rssi_series = target_rssi_mac.map(|m| {
-            registry.build_rssi_series(m, sub.rssi_window_sec, scope_ref, sub.rssi_overlay_all)
-        });
+        let rssi_series =
+            target_rssi_mac.map(|m| registry.build_rssi_series(m, sub.rssi_window_sec, scope_ref));
 
         TelemetryDeltaPayload {
             kind: "telemetry_delta",
@@ -405,7 +455,7 @@ impl SsrPartialEngine {
         active_scope: &str,
         now_ms: u64,
     ) -> String {
-        let scope_ref = sub.scope.as_ref();
+        let scope_ref = sub.scopes.as_slice();
         let search = sub.search_query.as_str();
         match sub.active_tab {
             InspectorTab::Fifo => {
@@ -479,9 +529,10 @@ impl SsrPartialEngine {
                 )
             }
             InspectorTab::Dropped => {
-                let counts = match scope_ref {
-                    Some(_) => fleet.drop_snapshot(scope_ref, now_ms),
-                    None => registry.drop_60s_snapshot(now_ms),
+                let counts = if scope_ref.is_empty() {
+                    registry.drop_60s_snapshot(now_ms)
+                } else {
+                    fleet.drop_snapshot(scope_ref, now_ms)
                 };
                 let categories: Vec<DropCategoryCell> = DropReason::ALL
                     .iter()
@@ -517,12 +568,29 @@ impl SsrPartialEngine {
                     })
                     .cloned()
                     .collect();
+                let per_page = 20usize;
+                let total_items = filtered.len();
+                let total_pages = total_items.div_ceil(per_page).max(1) as u32;
+                let current_page = sub.unique_page.clamp(1, total_pages);
+                let start_idx = usize::from(current_page as u16 - 1).saturating_mul(per_page);
+                let page_rows: Vec<_> = filtered
+                    .into_iter()
+                    .skip(start_idx)
+                    .take(per_page)
+                    .collect();
+                let start_item = if total_items == 0 { 0 } else { start_idx + 1 };
+                let end_item = (start_idx + page_rows.len()).min(total_items);
                 self.render_tpl(
                     "partials/gateways_matrix.html",
                     minijinja::context! {
-                        gateways => &filtered,
+                        gateways => &page_rows,
                         active_scope => active_scope,
                         is_admin => sub.is_admin,
+                        total_items => total_items,
+                        current_page => current_page,
+                        total_pages => total_pages,
+                        start_item => start_item,
+                        end_item => end_item,
                     },
                 )
             }
@@ -560,6 +628,17 @@ pub fn parse_scope_key(raw: &str) -> Option<GatewayKey> {
     let p = TopicPrefix::parse(p_raw).ok()?;
     let g = GatewayId::parse(g_raw).ok()?;
     Some(GatewayKey::new(p, g))
+}
+
+pub fn parse_scope_keys(raw: &str) -> Vec<GatewayKey> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return Vec::new();
+    }
+    let mut keys: Vec<GatewayKey> = trimmed.split(',').filter_map(parse_scope_key).collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 pub fn format_thousands(val: u64) -> String {

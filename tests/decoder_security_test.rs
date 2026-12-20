@@ -285,7 +285,7 @@ fn maintains_stable_first_seen_order_and_evicts_after_5_minutes() {
     let empty_macs = HashSet::new();
     let empty_keys = HashSet::new();
     let (cards, total, _, _) = registry.query_unique_page(UniquePageQuery {
-        scope: None,
+        scope: &[],
         search: "",
         page: 1,
         per_page: 10,
@@ -305,7 +305,7 @@ fn maintains_stable_first_seen_order_and_evicts_after_5_minutes() {
         ]
     );
 
-    let opts = registry.list_mac_options(None, "");
+    let opts = registry.list_mac_options(&[], "");
     let opt_macs: Vec<String> = opts.into_iter().map(|(m, _, _)| m).collect();
     assert_eq!(
         opt_macs,
@@ -318,21 +318,30 @@ fn maintains_stable_first_seen_order_and_evicts_after_5_minutes() {
 
     // Deterministic scanner ordering in RSSI series (alphabetical by gateway_key).
     registry.sample_rssi_tick(4, 12_000);
-    let series = registry.build_rssi_series(frame_a.mac, 10, None, true);
+    let series = registry.build_rssi_series(frame_a.mac, 10, &[]);
     assert_eq!(series.curves.len(), 2);
     assert_eq!(series.curves[0].gateway_key, "ar/gw-dock-04");
     assert_eq!(series.curves[0].color_index, 0);
     assert_eq!(series.curves[1].gateway_key, "ar/gw-lobby-01");
     assert_eq!(series.curves[1].color_index, 1);
 
+    let scoped_single = registry.build_rssi_series(frame_a.mac, 10, std::slice::from_ref(&gw_b));
+    assert_eq!(scoped_single.curves.len(), 1);
+    assert_eq!(scoped_single.curves[0].gateway_key, "ar/gw-dock-04");
+    assert!(scoped_single.min_rssi.is_some());
+    assert!(scoped_single.max_rssi.is_some());
+
+    let scoped_multi = registry.build_rssi_series(frame_a.mac, 10, &[gw_a.clone(), gw_b.clone()]);
+    assert_eq!(scoped_multi.curves.len(), 2);
+
     // Keep MAC_B alive at 200s; at t=312s (5m+ since A=1.5s and C=10s) only MAC_B remains.
     registry.record_accepted(&gw_a, &frame_b, dec, 200_000);
     let evicted = registry.evict_stale_beacons(312_000, 300_000);
     assert_eq!(evicted, 2);
-    assert_eq!(registry.unique_count(None), 1);
-    assert!(registry.contains_mac_in_scope(frame_b.mac, None));
-    assert!(!registry.contains_mac_in_scope(frame_a.mac, None));
-    assert!(!registry.contains_mac_in_scope(frame_c.mac, None));
+    assert_eq!(registry.unique_count(&[]), 1);
+    assert!(registry.contains_mac_in_scope(frame_b.mac, &[]));
+    assert!(!registry.contains_mac_in_scope(frame_a.mac, &[]));
+    assert!(!registry.contains_mac_in_scope(frame_c.mac, &[]));
 }
 
 #[test]
@@ -344,7 +353,7 @@ fn formats_fifo_stream_timestamp_with_full_date_and_ms() {
     frame.timestamp = EpochSec(1_765_177_500);
     let dec = decode_ble_frame(&frame);
     registry.record_accepted(&gw, &frame, dec, 1_765_177_500_347);
-    let fifo = registry.fifo_snapshot(None, "", 10);
+    let fifo = registry.fifo_snapshot(&[], "", 10);
     assert_eq!(fifo.len(), 1);
     assert_eq!(fifo[0].time_label.len(), 23);
     assert!(fifo[0].time_label.ends_with(".347"));
@@ -678,6 +687,16 @@ fn deduplicates_unique_ibeacons_and_ignores_non_ibeacons() {
     second_ibc.mac = MacAddress([0xAA, 0x11, 0x22, 0x33, 0x44, 0x01]);
     registry.record_accepted(&gw_a, &second_ibc, decode_ble_frame(&second_ibc), 1_600);
 
+    let mut same_maj_min_other_mac = fake_ibc_frame;
+    same_maj_min_other_mac.mac = MacAddress([0xC3, 0x00, 0x00, 0xAB, 0x70, 0xDF]);
+    same_maj_min_other_mac.rssi = RssiDbm(-67);
+    registry.record_accepted(
+        &gw_a,
+        &same_maj_min_other_mac,
+        decode_ble_frame(&same_maj_min_other_mac),
+        1_650,
+    );
+
     let fdf7_raw: [u8; 44] = hex::decode(
         "6B2752B44ECF7C83187F00B41D0201061916F7FD01164AA943F04740FF9CB0C7ECF8C0347000000000030000",
     )
@@ -691,12 +710,12 @@ fn deduplicates_unique_ibeacons_and_ignores_non_ibeacons() {
     registry.record_accepted(&gw_a, &ht_frame, decode_ble_frame(&ht_frame), 1_800);
 
     let mut expanded = HashSet::new();
-    expanded.insert("CB10023F-A318-3394-4199-A8730C7C1AEC:800:1277".into());
+    expanded.insert("C3:00:00:AB:70:D7".into());
     let raw_open = HashSet::new();
 
     let (cards, total, page, total_pages) =
         registry.query_unique_ibeacon_page(UniqueIbeaconPageQuery {
-            scope: None,
+            scope: &[],
             search: "",
             page: 1,
             per_page: 10,
@@ -704,7 +723,8 @@ fn deduplicates_unique_ibeacons_and_ignores_non_ibeacons() {
             raw_open_keys: &raw_open,
             now_ms: 2_000,
         });
-    assert_eq!((total, page, total_pages), (2, 1, 1));
+    assert_eq!((total, page, total_pages), (3, 1, 1));
+    assert_eq!(cards[0].mac, "C3:00:00:AB:70:D7");
     assert_eq!(cards[0].major, 800);
     assert_eq!(cards[0].minor, 1277);
     assert_eq!(cards[0].battery, "100%");
@@ -714,7 +734,7 @@ fn deduplicates_unique_ibeacons_and_ignores_non_ibeacons() {
     assert_eq!(cards[0].sightings.len(), 2);
 
     let (filtered, f_total, _, _) = registry.query_unique_ibeacon_page(UniqueIbeaconPageQuery {
-        scope: None,
+        scope: &[],
         search: "800:1277",
         page: 1,
         per_page: 10,
@@ -722,11 +742,12 @@ fn deduplicates_unique_ibeacons_and_ignores_non_ibeacons() {
         raw_open_keys: &raw_open,
         now_ms: 2_000,
     });
-    assert_eq!(f_total, 1);
-    assert_eq!(filtered[0].uuid, "CB10023F-A318-3394-4199-A8730C7C1AEC");
+    assert_eq!(f_total, 2);
+    assert_eq!(filtered[0].mac, "C3:00:00:AB:70:D7");
+    assert_eq!(filtered[1].mac, "C3:00:00:AB:70:DF");
 
     let (_, gw_b_total, _, _) = registry.query_unique_ibeacon_page(UniqueIbeaconPageQuery {
-        scope: Some(&gw_b),
+        scope: std::slice::from_ref(&gw_b),
         search: "",
         page: 1,
         per_page: 10,
@@ -735,4 +756,35 @@ fn deduplicates_unique_ibeacons_and_ignores_non_ibeacons() {
         now_ms: 2_000,
     });
     assert_eq!(gw_b_total, 1);
+}
+
+#[test]
+fn caps_per_beacon_sightings_to_top_16_gateways() {
+    use app::telemetry::registry::MAX_GATEWAYS_PER_BEACON;
+    let registry = BeaconRegistry::new(64);
+    let mac = MacAddress([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x42]);
+    let mut frame = frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C5");
+    frame.mac = mac;
+
+    for i in 0..25u8 {
+        let gw = GatewayKey::new(
+            TopicPrefix::parse("ar").unwrap(),
+            GatewayId::parse(&format!("gw-{i:02}")).unwrap(),
+        );
+        frame.rssi = RssiDbm(-95 + (i as i8));
+        registry.record_accepted(&gw, &frame, decode_ble_frame(&frame), 10_000);
+    }
+
+    let snapshot = registry.export_snapshot(&[]);
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].by_gateway.len(), MAX_GATEWAYS_PER_BEACON);
+    assert_eq!(snapshot[0].best_active_rssi, -71);
+    assert!(!snapshot[0].by_gateway.contains_key(&GatewayKey::new(
+        TopicPrefix::parse("ar").unwrap(),
+        GatewayId::parse("gw-00").unwrap(),
+    )));
+    assert!(snapshot[0].by_gateway.contains_key(&GatewayKey::new(
+        TopicPrefix::parse("ar").unwrap(),
+        GatewayId::parse("gw-24").unwrap(),
+    )));
 }

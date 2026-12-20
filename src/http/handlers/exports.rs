@@ -3,7 +3,7 @@ use crate::export::csv_exporter::stream_beacons_csv;
 use crate::export::xlsx_exporter::build_telemetry_workbook;
 use crate::http::handlers::{app_fail, record_audit};
 use crate::models::User;
-use crate::telemetry::ssr_renderer::parse_scope_key;
+use crate::telemetry::ssr_renderer::parse_scope_keys;
 use crate::telemetry::types::MacAddress;
 use futures_util::StreamExt;
 use laravel::auth::Authenticated;
@@ -26,7 +26,11 @@ pub async fn csv(
     runtime: Inject<Arc<TelemetryRuntime>>,
     Query(params): Query<ExportParams>,
 ) -> Download {
-    let scope = params.scope.as_deref().and_then(parse_scope_key);
+    let scope = params
+        .scope
+        .as_deref()
+        .map(parse_scope_keys)
+        .unwrap_or_default();
     record_audit(
         Some(&user),
         "telemetry.export_csv",
@@ -48,7 +52,11 @@ pub async fn xlsx(
     runtime: Inject<Arc<TelemetryRuntime>>,
     Query(params): Query<ExportParams>,
 ) -> laravel::Result<Download> {
-    let scope = params.scope.as_deref().and_then(parse_scope_key);
+    let scope = params
+        .scope
+        .as_deref()
+        .map(parse_scope_keys)
+        .unwrap_or_default();
     let target_mac = params
         .mac
         .as_deref()
@@ -71,7 +79,7 @@ pub async fn xlsx(
     let fleet = Arc::clone(&runtime.fleet);
     let registry = Arc::clone(&runtime.registry);
     let bytes = tokio::task::spawn_blocking(move || {
-        build_telemetry_workbook(&fleet, &registry, scope.as_ref(), target_mac, window_sec)
+        build_telemetry_workbook(&fleet, &registry, &scope, target_mac, window_sec)
     })
     .await
     .map_err(|e| app_fail(e.to_string()))?

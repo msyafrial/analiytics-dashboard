@@ -46,11 +46,6 @@ export function setupCommandPalette(
               },
             ]),
         {
-          label: 'Tab: Dropped Data',
-          hint: 'Inspector',
-          run: () => switchTabFromPalette(client, 'dropped'),
-        },
-        {
           label: isReader ? 'Tab: Readers' : 'Tab: Gateways',
           hint: 'Inspector',
           run: () => switchTabFromPalette(client, isReader ? 'readers' : 'gateways'),
@@ -77,16 +72,30 @@ export function setupCommandPalette(
             ),
         },
       );
-      const scopeSelect = (document.getElementById('fleetScopeSelect') ??
-        document.getElementById('readerScopeSelect')) as HTMLSelectElement | null;
-      if (scopeSelect) {
-        for (const opt of Array.from(scopeSelect.options)) {
-          if (opt.value !== 'all') {
+      const scopeMenu = document.getElementById('fleetScopeMenu');
+      if (scopeMenu) {
+        scopeMenu.querySelectorAll<HTMLElement>('[data-scope-key]').forEach((item) => {
+          const key = item.dataset.scopeKey ?? '';
+          const lbl = item.dataset.scopeLabel ?? key;
+          if (key) {
             base.push({
-              label: `Scope: ${opt.textContent ?? opt.value}`,
-              hint: opt.value,
-              run: () => client.sendIntent({ scope: opt.value }),
+              label: `Scope: ${lbl}`,
+              hint: key,
+              run: () => client.sendIntent({ scope: key }),
             });
+          }
+        });
+      } else {
+        const scopeSelect = document.getElementById('readerScopeSelect') as HTMLSelectElement | null;
+        if (scopeSelect) {
+          for (const opt of Array.from(scopeSelect.options)) {
+            if (opt.value !== 'all') {
+              base.push({
+                label: `Scope: ${opt.textContent ?? opt.value}`,
+                hint: opt.value,
+                run: () => client.sendIntent({ scope: opt.value }),
+              });
+            }
           }
         }
       }
