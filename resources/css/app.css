@@ -1427,11 +1427,11 @@ html[data-theme="light"] .theme-ico-dark {
 }
 
 .fifo-col-time {
-  width: 196px;
+  width: 186px;
 }
 
 .fifo-col-gateway {
-  width: 132px;
+  width: 168px;
 }
 
 .fifo-col-mac {
@@ -1439,7 +1439,7 @@ html[data-theme="light"] .theme-ico-dark {
 }
 
 .fifo-col-protocol {
-  width: 142px;
+  width: 172px;
 }
 
 .fifo-col-rssi {
@@ -1447,7 +1447,7 @@ html[data-theme="light"] .theme-ico-dark {
 }
 
 .fifo-col-pdu {
-  width: 148px;
+  width: 158px;
 }
 
 .fifo-col-summary {

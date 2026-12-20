@@ -457,3 +457,150 @@ fn parses_reader_sample_payload_and_hb_and_routes_topics() {
     assert_eq!((pts[1].ts_ms, pts[1].rssi), (9_750, None));
     assert_eq!((pts[2].ts_ms, pts[2].rssi), (10_000, Some(-79)));
 }
+
+#[test]
+fn decodes_all_minew_beaconplus_v005_frames() {
+    let fake_ibc = decode_ble_frame(&frame_with_ad(
+        "0201060303F1FF17160112233445566778899AABBCCDDEEFF003E807D0C564",
+    ));
+    assert_eq!(fake_ibc.protocol, ProtocolKind::MinewExt);
+    assert_eq!(
+        find_field(&fake_ibc, "uuid"),
+        Some("01122334-4556-6778-899A-ABBCCDDEEFF0")
+    );
+    assert_eq!(find_field(&fake_ibc, "major"), Some("1000"));
+    assert_eq!(find_field(&fake_ibc, "minor"), Some("2000"));
+    assert_eq!(find_field(&fake_ibc, "ranging"), Some("-59 dBm"));
+    assert_eq!(find_field(&fake_ibc, "battery"), Some("100%"));
+
+    let ht = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF1016E1FFA1016419734864009078563412",
+    ));
+    assert_eq!(ht.protocol, ProtocolKind::MinewHt);
+    assert_eq!(find_field(&ht, "battery"), Some("100%"));
+    assert_eq!(find_field(&ht, "temp"), Some("25.45 °C"));
+    assert_eq!(find_field(&ht, "humidity"), Some("72.39%"));
+    assert_eq!(find_field(&ht, "mac"), Some("12:34:56:78:90:00"));
+
+    let temp = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF0E16E1FFA113641973009078563412",
+    ));
+    assert_eq!(temp.protocol, ProtocolKind::MinewTemp);
+    assert_eq!(find_field(&temp, "temp"), Some("25.45 °C"));
+    assert_eq!(find_field(&temp, "mac"), Some("12:34:56:78:90:00"));
+
+    let acc = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF1216E1FFA103640000FF80013B009078563412",
+    ));
+    assert_eq!(acc.protocol, ProtocolKind::MinewAcc);
+    assert_eq!(find_field(&acc, "accel"), Some("X:0.00 Y:-0.50 Z:1.23g"));
+    assert_eq!(find_field(&acc, "mac"), Some("12:34:56:78:90:00"));
+
+    let lux = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF0E16E1FFA105644000009078563412",
+    ));
+    assert_eq!(lux.protocol, ProtocolKind::MinewLux);
+    assert_eq!(find_field(&lux, "lux"), Some("16384 lux"));
+
+    let pressure = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF0E16E1FFA110644000009078563412",
+    ));
+    assert_eq!(pressure.protocol, ProtocolKind::MinewPressure);
+    assert_eq!(find_field(&pressure, "pressure"), Some("16384 gram"));
+
+    let pir = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF0E16E1FFA111640001009078563412",
+    ));
+    assert_eq!(pir.protocol, ProtocolKind::MinewPir);
+    assert!(!pir.alarm_triggered);
+    assert_eq!(find_field(&pir, "pir"), Some("Detected"));
+
+    let pir_clear = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF0E16E1FFA111640000009078563412",
+    ));
+    assert_eq!(find_field(&pir_clear, "pir"), Some("Clear"));
+
+    let tvoc = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF0E16E1FFA112644000009078563412",
+    ));
+    assert_eq!(tvoc.protocol, ProtocolKind::MinewTvoc);
+    assert_eq!(find_field(&tvoc, "tvoc"), Some("16384 ppb"));
+
+    let dfu = decode_ble_frame(&frame_with_ad("0201060303E1FF0B16E1FFA107009078563412"));
+    assert_eq!(dfu.protocol, ProtocolKind::MinewDfu);
+    assert_eq!(find_field(&dfu, "mode"), Some("DFU"));
+    assert_eq!(find_field(&dfu, "mac"), Some("12:34:56:78:90:00"));
+
+    let dev_info = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF1016E1FFA10864009078563412594C574C",
+    ));
+    assert_eq!(dev_info.protocol, ProtocolKind::MinewDeviceInfo);
+    assert_eq!(find_field(&dev_info, "name"), Some("YLWL"));
+    assert_eq!(find_field(&dev_info, "battery"), Some("100%"));
+    assert_eq!(find_field(&dev_info, "mac"), Some("12:34:56:78:90:00"));
+
+    let cfg = decode_ble_frame(&frame_with_ad(
+        "0201060303AAFE11079ECADC240EE5A9E093F304820100287F",
+    ));
+    assert_eq!(cfg.protocol, ProtocolKind::MinewConfig);
+    assert_eq!(
+        find_field(&cfg, "uuid"),
+        Some("7F280001-8204-F393-E0A9-E50E24DCCA9E")
+    );
+
+    let acc_gyro = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF1716E1FFA1150000FF80013B000000449E58009078563412",
+    ));
+    assert_eq!(acc_gyro.protocol, ProtocolKind::MinewAccGyro);
+    assert_eq!(
+        find_field(&acc_gyro, "accel"),
+        Some("X:0.00 Y:-0.50 Z:1.23g")
+    );
+    assert_eq!(
+        find_field(&acc_gyro, "gyro"),
+        Some("X:0.00 Y:0.68 Z:-250.00 dps")
+    );
+    assert_eq!(find_field(&acc_gyro, "mac"), Some("12:34:56:78:90:00"));
+
+    let dig_press = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF1016E1FFA1176404840000009078563412",
+    ));
+    assert_eq!(dig_press.protocol, ProtocolKind::MinewDigitalPressure);
+    assert_eq!(find_field(&dig_press, "pressure"), Some("1156.0 hPa"));
+
+    let mag = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF1216E1FFA1166400003380013B009078563412",
+    ));
+    assert_eq!(mag.protocol, ProtocolKind::MinewMagnetometer);
+    assert_eq!(
+        find_field(&mag, "mag"),
+        Some("X:0.00 Y:51.50 Z:1.23 (10mG)")
+    );
+
+    let vib = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF1116E1FFA118641234567801009078563412",
+    ));
+    assert_eq!(vib.protocol, ProtocolKind::MinewVibration);
+    assert!(!vib.alarm_triggered);
+    assert_eq!(find_field(&vib, "status"), Some("In Vibration"));
+    assert_eq!(find_field(&vib, "timestamp"), Some("0x12345678"));
+
+    let photo = decode_ble_frame(&frame_with_ad(
+        "0201060303E1FF0E16E1FFA1196403E8009078563412",
+    ));
+    assert_eq!(photo.protocol, ProtocolKind::MinewPhotoresistance);
+    assert_eq!(find_field(&photo, "lumens"), Some("1000 lm"));
+
+    let tamper = decode_ble_frame(&frame_with_ad("0201060303E1FF0D16E1FFA1206401009078563412"));
+    assert_eq!(tamper.protocol, ProtocolKind::MinewTamper);
+    assert_eq!(tamper.vendor_class, "minew");
+    assert_eq!(ProtocolKind::Ibeacon.vendor_class(), "apple");
+    assert_eq!(ProtocolKind::EddyUid.vendor_class(), "eddy");
+    assert_eq!(ProtocolKind::MokoAlarm.vendor_class(), "moko");
+    assert_eq!(ProtocolKind::Raw.vendor_class(), "raw");
+    assert!(!tamper.alarm_triggered);
+    assert_eq!(find_field(&tamper, "status"), Some("Demolished"));
+
+    let truncated_a1 = decode_ble_frame(&frame_with_ad("0201060516E1FFA101"));
+    assert_eq!(truncated_a1.protocol, ProtocolKind::Raw);
+}

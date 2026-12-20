@@ -466,18 +466,7 @@ impl BeaconRegistry {
             if now_ms.saturating_sub(seen_ms) <= ACTIVE_SCANNER_WINDOW_MS {
                 active_5s += 1;
             }
-            let p_idx = match v.primary_protocol {
-                ProtocolKind::Ibeacon => 0,
-                ProtocolKind::EddyUid | ProtocolKind::EddyUrl | ProtocolKind::EddyTlm => 1,
-                ProtocolKind::MokoAlarm
-                | ProtocolKind::MokoSensor
-                | ProtocolKind::MokoDevice
-                | ProtocolKind::MokoAcc
-                | ProtocolKind::MokoTh
-                | ProtocolKind::MokoIbeacon => 2,
-                ProtocolKind::MinewExt | ProtocolKind::MinewInfo => 3,
-                ProtocolKind::Raw => 4,
-            };
+            let p_idx = v.primary_protocol.mix_bucket();
             proto_counts[p_idx] += 1;
             if v.by_gateway.len() >= 2 {
                 multi_cnt += 1;

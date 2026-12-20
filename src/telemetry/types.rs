@@ -155,6 +155,22 @@ pub enum ProtocolKind {
     EddyTlm,
     MinewExt,
     MinewInfo,
+    MinewHt,
+    MinewTemp,
+    MinewAcc,
+    MinewLux,
+    MinewPressure,
+    MinewPir,
+    MinewTvoc,
+    MinewDfu,
+    MinewDeviceInfo,
+    MinewConfig,
+    MinewAccGyro,
+    MinewDigitalPressure,
+    MinewMagnetometer,
+    MinewVibration,
+    MinewPhotoresistance,
+    MinewTamper,
     Raw,
 }
 
@@ -173,6 +189,22 @@ impl ProtocolKind {
             Self::EddyTlm => "eddy_tlm",
             Self::MinewExt => "minew_ext",
             Self::MinewInfo => "minew_info",
+            Self::MinewHt => "minew_ht",
+            Self::MinewTemp => "minew_temp",
+            Self::MinewAcc => "minew_acc",
+            Self::MinewLux => "minew_lux",
+            Self::MinewPressure => "minew_pressure",
+            Self::MinewPir => "minew_pir",
+            Self::MinewTvoc => "minew_tvoc",
+            Self::MinewDfu => "minew_dfu",
+            Self::MinewDeviceInfo => "minew_device_info",
+            Self::MinewConfig => "minew_config",
+            Self::MinewAccGyro => "minew_acc_gyro",
+            Self::MinewDigitalPressure => "minew_digital_pressure",
+            Self::MinewMagnetometer => "minew_magnetometer",
+            Self::MinewVibration => "minew_vibration",
+            Self::MinewPhotoresistance => "minew_photoresistance",
+            Self::MinewTamper => "minew_tamper",
             Self::Raw => "raw",
         }
     }
@@ -190,7 +222,22 @@ impl ProtocolKind {
             Self::EddyUrl => "Eddystone-URL",
             Self::EddyTlm => "Eddystone-TLM",
             Self::MinewExt => "Minew iBeacon_ext",
-            Self::MinewInfo => "Minew Device Info",
+            Self::MinewInfo | Self::MinewDeviceInfo => "Minew Device Info",
+            Self::MinewHt => "Minew HT",
+            Self::MinewTemp => "Minew Temp",
+            Self::MinewAcc => "Minew ACC-Axis",
+            Self::MinewLux => "Minew Light Lux",
+            Self::MinewPressure => "Minew Pressure",
+            Self::MinewPir => "Minew PIR",
+            Self::MinewTvoc => "Minew TVOC",
+            Self::MinewDfu => "Minew DFU",
+            Self::MinewConfig => "Minew Config",
+            Self::MinewAccGyro => "Minew Acc & Gyro",
+            Self::MinewDigitalPressure => "Minew Digital Pressure",
+            Self::MinewMagnetometer => "Minew Magnetometer",
+            Self::MinewVibration => "Minew Vibration",
+            Self::MinewPhotoresistance => "Minew Photoresistance",
+            Self::MinewTamper => "Minew Tamper Proof",
             Self::Raw => "Raw BLE Data",
         }
     }
@@ -202,11 +249,43 @@ impl ProtocolKind {
             | Self::MokoDevice
             | Self::MokoAcc
             | Self::MokoTh
-            | Self::MokoIbeacon => "proto-moko",
-            Self::Ibeacon => "proto-apple",
-            Self::EddyUid | Self::EddyUrl | Self::EddyTlm => "proto-eddy",
-            Self::MinewExt | Self::MinewInfo => "proto-minew",
-            Self::Raw => "proto-raw",
+            | Self::MokoIbeacon => "moko",
+            Self::Ibeacon => "apple",
+            Self::EddyUid | Self::EddyUrl | Self::EddyTlm => "eddy",
+            Self::MinewExt
+            | Self::MinewInfo
+            | Self::MinewHt
+            | Self::MinewTemp
+            | Self::MinewAcc
+            | Self::MinewLux
+            | Self::MinewPressure
+            | Self::MinewPir
+            | Self::MinewTvoc
+            | Self::MinewDfu
+            | Self::MinewDeviceInfo
+            | Self::MinewConfig
+            | Self::MinewAccGyro
+            | Self::MinewDigitalPressure
+            | Self::MinewMagnetometer
+            | Self::MinewVibration
+            | Self::MinewPhotoresistance
+            | Self::MinewTamper => "minew",
+            Self::Raw => "raw",
+        }
+    }
+
+    pub const fn mix_bucket(self) -> usize {
+        match self {
+            Self::Ibeacon => 0,
+            Self::EddyUid | Self::EddyUrl | Self::EddyTlm => 1,
+            Self::MokoAlarm
+            | Self::MokoSensor
+            | Self::MokoDevice
+            | Self::MokoAcc
+            | Self::MokoTh
+            | Self::MokoIbeacon => 2,
+            Self::Raw => 4,
+            _ => 3,
         }
     }
 }

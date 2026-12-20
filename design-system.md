@@ -48,7 +48,7 @@
 | `--proto-apple` | `#38BDF8` | iBeacon micro-dot (`6px`) |
 | `--proto-eddy` | `#34D399` | Eddystone UID/URL/TLM micro-dot (`6px`) |
 | `--proto-moko` | `#A78BFA` | MOKO Smart BXP schemas micro-dot (`6px`) |
-| `--proto-minew` | `#FB923C` | Minew schemas micro-dot (`6px`) |
+| `--proto-minew` | `#FB923C` | Minew BeaconPlus V005 schemas micro-dot (`6px`) |
 | `--proto-raw` | `#94A3B8` | Raw BLE fallback micro-dot (`6px`) |
 
 ### Multi-Scanner RSSI Overlay Palette (4 Max Distinct Curves)
@@ -96,7 +96,7 @@ Three-column responsive bento row (`repeat(3, minmax(0, 1fr))` desktop, 2-column
   - `Unique Beacons` card headers (`.uc-head`), `.uc-head`/`.slot-head`, `.cmd-status-strip`, `.session-ribbon`, `.scanner-strip`, `.rssi-meta-strip`, `.drop-filter-strip`, and `.raw-strip` (6-segment `Raw 44B`) enforce:
     `display: flex; flex-wrap: nowrap; overflow-x: auto; flex-shrink: 0;`
     with `min-width: 0` on ancestors so vertical row wrapping never occurs at any desktop/tablet/mobile width.
-  - `FIFO Stream` table (`.fifo-table`) enforces `table-layout: fixed; min-width: 1080px; width: 100%;` with locked column widths (`196px` Time in `YYYY-MM-DD HH:MM:SS.mmm` local millisecond precision, `132px` Gateway, `154px` MAC Address, `142px` Protocol, `88px` RSSI, `148px` PDU/Len, fluid `Decoded Summary` without `Seq` column) and `39px` uniform row height so column geometry stays completely invariant across real-time stream updates.
+  - `FIFO Stream` table (`.fifo-table`) enforces `table-layout: fixed; min-width: 1080px; width: 100%;` with locked column widths (`186px` Time in `YYYY-MM-DD HH:MM:SS.mmm` local millisecond precision, `168px` Gateway, `154px` MAC Address, `172px` Protocol, `88px` RSSI, `158px` PDU/Len, fluid `Decoded Summary` without `Seq` column) and `39px` uniform row height so column geometry stays completely invariant across real-time stream updates.
   - `/reader` `FIFO Stream` table (`.reader-fifo-table`) enforces `table-layout: fixed; min-width: 720px; width: 100%;` with locked column widths (`210px` Time, `160px` Reader, `120px` Major, `120px` Minor, fluid `RSSI`) and `39px` uniform row height, displaying iBeacon telemetry keyed by `(major, minor)` from `rdr/+` (`readerCode` parsed from payload bytes `24..30`) and `CRHC3048` heartbeat status.
   - **Fixed-Height Card Contract**: `.kpi-card` locks `height: 84px`; `.chart-panel` keeps `min-height: 328px` (stretching cleanly when controls wrap so `-100 dBm` bottom ticks never clip); `.inspector-panel` locks `height: 520px` (`480px` `< 768px`) with `.inspector-body` (`flex: 1; min-height: 0`) delegating vertical scroll to `.table-scroll` (with sticky `thead th`) or `.unique-list` while keeping `.pager-bar` pinned; `/brokers` `.brokers-table-card` (`300px`) and `/audit` `.audit-table-card` (`540px`) lock table card heights identically; `.gateways-table` uses compact `8px` horizontal cell padding and `4px` action gap so all controls fit cleanly at `1440px`.
 - **UI Cleanliness & Zero-Comment Invariant**:

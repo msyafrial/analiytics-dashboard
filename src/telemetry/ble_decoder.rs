@@ -29,7 +29,14 @@ struct AdScanContext<'a> {
     first_ad_type: Option<u8>,
     mfr_apple: Option<&'a [u8]>,
     svc_data: Vec<&'a [u8]>,
+    has_uuid_fff1: bool,
+    has_config_uuid128: bool,
 }
+
+const MINEW_CONFIG_UUID128_LE: [u8; 16] = [
+    0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0, 0x93, 0xF3, 0x04, 0x82, 0x01, 0x00, 0x28, 0x7F,
+];
+const MINEW_CONFIG_UUID_STR: &str = "7F280001-8204-F393-E0A9-E50E24DCCA9E";
 
 pub fn decode_ble_frame(frame: &MqttBleFrame44) -> DecodedBeacon {
     let ad_slice = frame.active_ad_slice();
@@ -42,6 +49,9 @@ pub fn decode_ble_frame(frame: &MqttBleFrame44) -> DecodedBeacon {
         && let Some(decoded) = decode_ibeacon(mfr)
     {
         return decoded;
+    }
+    if ctx.has_config_uuid128 {
+        return build_minew_config(ctx.local_name.as_deref(), ctx.tx_power);
     }
     if let Some(name) = ctx.local_name {
         return build_minew_info(name);
@@ -56,6 +66,8 @@ fn scan_ad_structures(ad_slice: &[u8]) -> AdScanContext<'_> {
         first_ad_type: None,
         mfr_apple: None,
         svc_data: Vec::new(),
+        has_uuid_fff1: false,
+        has_config_uuid128: false,
     };
 
     let mut idx = 0usize;
@@ -97,6 +109,16 @@ fn scan_ad_structures(ad_slice: &[u8]) -> AdScanContext<'_> {
 
 fn record_ad_entry<'a>(ctx: &mut AdScanContext<'a>, ad_type: u8, data: &'a [u8]) {
     match ad_type {
+        0x02 | 0x03 => {
+            if data.as_chunks::<2>().0.contains(&[0xF1, 0xFF]) {
+                ctx.has_uuid_fff1 = true;
+            }
+        }
+        0x06 | 0x07 => {
+            if data.as_chunks::<16>().0.contains(&MINEW_CONFIG_UUID128_LE) {
+                ctx.has_config_uuid128 = true;
+            }
+        }
         0x08 | 0x09 => {
             let clean = sanitize_ascii_text(data);
             if !clean.is_empty() {
@@ -154,7 +176,13 @@ fn try_decode_service_protocols(
                 return d;
             }
         }
-        if let Some(d) = decode_minew_ext(data) {
+        if data.starts_with(&[0xE1, 0xFF, 0xA1])
+            && let Some(d) =
+                decode_minew_a1(data, frame.mac, ctx.local_name.as_deref(), ctx.tx_power)
+        {
+            return Some(d);
+        }
+        if let Some(d) = decode_minew_ext(data, ctx.has_uuid_fff1, ctx.tx_power) {
             return Some(d);
         }
     }
@@ -510,14 +538,20 @@ fn decode_ibeacon(data: &[u8]) -> Option<DecodedBeacon> {
     })
 }
 
-fn decode_minew_ext(data: &[u8]) -> Option<DecodedBeacon> {
-    let payload = if data.starts_with(&[0xE1, 0xFF]) && data.len() >= 24 {
+fn decode_minew_ext(
+    data: &[u8],
+    has_uuid_fff1: bool,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    let payload = if data.starts_with(&[0xE1, 0xFF]) && data.len() >= 24 && data[2] != 0xA1 {
         &data[2..]
-    } else if data.len() >= 22
-        && !data.starts_with(&[0xAA, 0xFE])
-        && !data.starts_with(&[0xAB, 0xFE])
-        && !data.starts_with(&[0x00, 0xEA])
-        && !data.starts_with(&[0xE0, 0xFE])
+    } else if !data.starts_with(&[0xE1, 0xFF])
+        && data.len() >= 22
+        && (has_uuid_fff1
+            || (!data.starts_with(&[0xAA, 0xFE])
+                && !data.starts_with(&[0xAB, 0xFE])
+                && !data.starts_with(&[0x00, 0xEA])
+                && !data.starts_with(&[0xE0, 0xFE])))
     {
         data
     } else {
@@ -533,13 +567,14 @@ fn decode_minew_ext(data: &[u8]) -> Option<DecodedBeacon> {
     let ranging = payload[20] as i8;
     let battery = payload[21];
 
-    let fields = vec![
+    let mut fields = vec![
         field("uuid", "UUID", uuid.clone()),
         field("major", "Major", format_compact!("{major}")),
         field("minor", "Minor", format_compact!("{minor}")),
         field("battery", "Battery", format_compact!("{battery}%")),
         field("ranging", "Ranging", format_compact!("{ranging} dBm")),
     ];
+    push_tx_power(&mut fields, tx_power);
 
     Some(DecodedBeacon {
         protocol: ProtocolKind::MinewExt,
@@ -552,6 +587,431 @@ fn decode_minew_ext(data: &[u8]) -> Option<DecodedBeacon> {
         alarm_triggered: false,
         fields,
     })
+}
+
+fn decode_minew_a1(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    local_name: Option<&str>,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 4 || !data.starts_with(&[0xE1, 0xFF, 0xA1]) {
+        return None;
+    }
+    match data[3] {
+        0x01 => decode_minew_ht(data, frame_mac, tx_power),
+        0x03 => decode_minew_vec3(
+            data,
+            frame_mac,
+            tx_power,
+            ProtocolKind::MinewAcc,
+            "accel",
+            "Accel",
+            "g",
+        ),
+        0x05 => decode_minew_u16_scalar(
+            data,
+            frame_mac,
+            tx_power,
+            ProtocolKind::MinewLux,
+            "lux",
+            "Lux",
+            "lux",
+        ),
+        0x07 => decode_minew_dfu(data, frame_mac, tx_power),
+        0x08 => decode_minew_device_info(data, frame_mac, local_name, tx_power),
+        0x10 => decode_minew_u16_scalar(
+            data,
+            frame_mac,
+            tx_power,
+            ProtocolKind::MinewPressure,
+            "pressure",
+            "Pressure",
+            "gram",
+        ),
+        0x11 => decode_minew_pir(data, frame_mac, tx_power),
+        0x12 => decode_minew_u16_scalar(
+            data,
+            frame_mac,
+            tx_power,
+            ProtocolKind::MinewTvoc,
+            "tvoc",
+            "TVOC",
+            "ppb",
+        ),
+        0x13 => decode_minew_temp(data, frame_mac, tx_power),
+        0x15 => decode_minew_acc_gyro(data, frame_mac, tx_power),
+        0x16 => decode_minew_vec3(
+            data,
+            frame_mac,
+            tx_power,
+            ProtocolKind::MinewMagnetometer,
+            "mag",
+            "Mag",
+            " (10mG)",
+        ),
+        0x17 => decode_minew_digital_pressure(data, frame_mac, tx_power),
+        0x18 => decode_minew_vibration(data, frame_mac, tx_power),
+        0x19 => decode_minew_u16_scalar(
+            data,
+            frame_mac,
+            tx_power,
+            ProtocolKind::MinewPhotoresistance,
+            "lumens",
+            "Lumens",
+            "lm",
+        ),
+        0x20 => decode_minew_tamper(data, frame_mac, tx_power),
+        _ => None,
+    }
+}
+
+fn decode_minew_ht(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 15 {
+        return None;
+    }
+    let batt = data[4];
+    let temp = fixed_8_8_signed(data, 5);
+    let humidity = fixed_8_8_unsigned(data, 7);
+    let mac = extract_embedded_mac_le(data, 9, frame_mac);
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field("temp", "Temp", format_compact!("{temp:.2} °C")),
+        field("humidity", "Humidity", format_compact!("{humidity:.2}%")),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewHt,
+        format_compact!("{temp:.2} °C · {humidity:.2}% · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_temp(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 13 {
+        return None;
+    }
+    let batt = data[4];
+    let temp = fixed_8_8_signed(data, 5);
+    let mac = extract_embedded_mac_le(data, 7, frame_mac);
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field("temp", "Temp", format_compact!("{temp:.2} °C")),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewTemp,
+        format_compact!("{temp:.2} °C · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_vec3(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+    protocol: ProtocolKind,
+    key: &'static str,
+    label: &'static str,
+    unit: &'static str,
+) -> Option<DecodedBeacon> {
+    if data.len() < 17 {
+        return None;
+    }
+    let batt = data[4];
+    let x = fixed_8_8_signed(data, 5);
+    let y = fixed_8_8_signed(data, 7);
+    let z = fixed_8_8_signed(data, 9);
+    let mac = extract_embedded_mac_le(data, 11, frame_mac);
+    let vec_str = format_compact!("X:{x:.2} Y:{y:.2} Z:{z:.2}{unit}");
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field(key, label, vec_str.clone()),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        protocol,
+        format_compact!("{vec_str} · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_u16_scalar(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+    protocol: ProtocolKind,
+    key: &'static str,
+    label: &'static str,
+    unit: &'static str,
+) -> Option<DecodedBeacon> {
+    if data.len() < 13 {
+        return None;
+    }
+    let batt = data[4];
+    let val = u16::from_be_bytes([data[5], data[6]]);
+    let mac = extract_embedded_mac_le(data, 7, frame_mac);
+    let val_str = format_compact!("{val} {unit}");
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field(key, label, val_str.clone()),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        protocol,
+        format_compact!("{val_str} · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_pir(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 13 {
+        return None;
+    }
+    let batt = data[4];
+    let pir_raw = u16::from_be_bytes([data[5], data[6]]);
+    let status = match pir_raw {
+        0x0000 => CompactString::const_new("Clear"),
+        0x0001 => CompactString::const_new("Detected"),
+        other => format_compact!("0x{other:04X}"),
+    };
+    let mac = extract_embedded_mac_le(data, 7, frame_mac);
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field("pir", "PIR", status.clone()),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewPir,
+        format_compact!("PIR {status} · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_dfu(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 10 {
+        return None;
+    }
+    let mac = extract_embedded_mac_le(data, 4, frame_mac);
+    let fields = vec![
+        field("mode", "Mode", CompactString::const_new("DFU")),
+        field("mac", "MAC", mac.clone()),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewDfu,
+        format_compact!("DFU · {mac}"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_device_info(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    local_name: Option<&str>,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 11 {
+        return None;
+    }
+    let batt = data[4];
+    let mac = extract_embedded_mac_le(data, 5, frame_mac);
+    let parsed_name = sanitize_ascii_text(&data[11..]);
+    let name = if !parsed_name.is_empty() {
+        parsed_name
+    } else if let Some(ln) = local_name {
+        CompactString::from(ln)
+    } else {
+        CompactString::const_new("-")
+    };
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field("name", "Name", name.clone()),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewDeviceInfo,
+        format_compact!("{name} · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_acc_gyro(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 22 {
+        return None;
+    }
+    let ax = fixed_8_8_signed(data, 4);
+    let ay = fixed_8_8_signed(data, 6);
+    let az = fixed_8_8_signed(data, 8);
+    let gx = f64::from(i16::from_be_bytes([data[10], data[11]])) * 0.01;
+    let gy = f64::from(i16::from_be_bytes([data[12], data[13]])) * 0.01;
+    let gz = f64::from(i16::from_be_bytes([data[14], data[15]])) * 0.01;
+    let mac = extract_embedded_mac_le(data, 16, frame_mac);
+    let accel_str = format_compact!("X:{ax:.2} Y:{ay:.2} Z:{az:.2}g");
+    let gyro_str = format_compact!("X:{gx:.2} Y:{gy:.2} Z:{gz:.2} dps");
+    let fields = vec![
+        field("accel", "Accel", accel_str.clone()),
+        field("gyro", "Gyro", gyro_str.clone()),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewAccGyro,
+        format_compact!("A({ax:.2},{ay:.2},{az:.2})g G({gx:.1},{gy:.1},{gz:.1})dps"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_digital_pressure(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 15 {
+        return None;
+    }
+    let batt = data[4];
+    let raw = u32::from_be_bytes([data[5], data[6], data[7], data[8]]);
+    let hpa = f64::from(raw) / 65536.0;
+    let mac = extract_embedded_mac_le(data, 9, frame_mac);
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field("pressure", "Pressure", format_compact!("{hpa:.1} hPa")),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewDigitalPressure,
+        format_compact!("{hpa:.1} hPa · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_vibration(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 16 {
+        return None;
+    }
+    let batt = data[4];
+    let ts = u32::from_be_bytes([data[5], data[6], data[7], data[8]]);
+    let status = match data[9] {
+        0x00 => CompactString::const_new("No Vibration"),
+        0x01 => CompactString::const_new("In Vibration"),
+        other => format_compact!("0x{other:02X}"),
+    };
+    let mac = extract_embedded_mac_le(data, 10, frame_mac);
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field("status", "Status", status.clone()),
+        field("timestamp", "Timestamp", format_compact!("0x{ts:08X}")),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewVibration,
+        format_compact!("{status} · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn decode_minew_tamper(
+    data: &[u8],
+    frame_mac: crate::telemetry::types::MacAddress,
+    tx_power: Option<i8>,
+) -> Option<DecodedBeacon> {
+    if data.len() < 12 {
+        return None;
+    }
+    let batt = data[4];
+    let status = match data[5] {
+        0x00 => CompactString::const_new("Normal"),
+        0x01 => CompactString::const_new("Demolished"),
+        other => format_compact!("0x{other:02X}"),
+    };
+    let mac = extract_embedded_mac_le(data, 6, frame_mac);
+    let fields = vec![
+        field("battery", "Battery", format_compact!("{batt}%")),
+        field("status", "Status", status.clone()),
+        field("mac", "MAC", mac),
+    ];
+    Some(build_minew_frame(
+        ProtocolKind::MinewTamper,
+        format_compact!("{status} · {batt}%"),
+        fields,
+        tx_power,
+    ))
+}
+
+fn build_minew_config(local_name: Option<&str>, tx_power: Option<i8>) -> DecodedBeacon {
+    let uuid = CompactString::const_new(MINEW_CONFIG_UUID_STR);
+    let mut fields = vec![field("uuid", "UUID", uuid.clone())];
+    if let Some(name) = local_name {
+        fields.push(field("name", "Name", CompactString::from(name)));
+    }
+    push_tx_power(&mut fields, tx_power);
+    let summary = local_name
+        .map(|n| format_compact!("Config · {n}"))
+        .unwrap_or_else(|| CompactString::const_new("Config Service"));
+    DecodedBeacon {
+        protocol: ProtocolKind::MinewConfig,
+        protocol_label: ProtocolKind::MinewConfig.label(),
+        vendor_class: ProtocolKind::MinewConfig.vendor_class(),
+        summary,
+        uuid: Some(uuid),
+        major: None,
+        minor: None,
+        alarm_triggered: false,
+        fields,
+    }
+}
+
+fn build_minew_frame(
+    protocol: ProtocolKind,
+    summary: CompactString,
+    mut fields: Vec<DecodedField>,
+    tx_power: Option<i8>,
+) -> DecodedBeacon {
+    push_tx_power(&mut fields, tx_power);
+    DecodedBeacon {
+        protocol,
+        protocol_label: protocol.label(),
+        vendor_class: protocol.vendor_class(),
+        summary,
+        uuid: None,
+        major: None,
+        minor: None,
+        alarm_triggered: false,
+        fields,
+    }
 }
 
 fn decode_eddy_uid(data: &[u8]) -> Option<DecodedBeacon> {
@@ -746,21 +1206,44 @@ fn extract_embedded_mac(
     offset: usize,
     fallback: crate::telemetry::types::MacAddress,
 ) -> CompactString {
+    extract_mac_slice(data, offset, fallback, false)
+}
+
+fn extract_embedded_mac_le(
+    data: &[u8],
+    offset: usize,
+    fallback: crate::telemetry::types::MacAddress,
+) -> CompactString {
+    extract_mac_slice(data, offset, fallback, true)
+}
+
+fn extract_mac_slice(
+    data: &[u8],
+    offset: usize,
+    fallback: crate::telemetry::types::MacAddress,
+    little_endian: bool,
+) -> CompactString {
     let Some(end) = offset.checked_add(6) else {
         return fallback.to_compact();
     };
     if data.len() >= end {
-        let m = crate::telemetry::types::MacAddress([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-            data[offset + 4],
-            data[offset + 5],
-        ]);
-        return m.to_compact();
+        let s = &data[offset..end];
+        let bytes = if little_endian {
+            [s[5], s[4], s[3], s[2], s[1], s[0]]
+        } else {
+            [s[0], s[1], s[2], s[3], s[4], s[5]]
+        };
+        return crate::telemetry::types::MacAddress(bytes).to_compact();
     }
     fallback.to_compact()
+}
+
+fn fixed_8_8_signed(data: &[u8], offset: usize) -> f64 {
+    f64::from(i16::from_be_bytes([data[offset], data[offset + 1]])) / 256.0
+}
+
+fn fixed_8_8_unsigned(data: &[u8], offset: usize) -> f64 {
+    f64::from(u16::from_be_bytes([data[offset], data[offset + 1]])) / 256.0
 }
 
 fn push_tx_power(fields: &mut Vec<DecodedField>, tx_power: Option<i8>) {
