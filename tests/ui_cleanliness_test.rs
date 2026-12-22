@@ -19,6 +19,11 @@ const TRACKED_UI_FILES: &[(&str, &str, &str)] = &[
         include_str!("../resources/ts/canvas_perf.ts"),
     ),
     (
+        "resources/ts/canvas_proximity.ts",
+        "ts",
+        include_str!("../resources/ts/canvas_proximity.ts"),
+    ),
+    (
         "resources/ts/canvas_rssi.ts",
         "ts",
         include_str!("../resources/ts/canvas_rssi.ts"),

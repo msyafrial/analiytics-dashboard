@@ -1,4 +1,8 @@
 use crate::telemetry::gateway_fleet::format_ago;
+use crate::telemetry::proximity::{
+    PROX_HISTORY_SLOTS, ProximityConfig, ProximitySeriesPayload, SecRssiHistory,
+    evaluate_proximity_series,
+};
 use crate::telemetry::reader::fleet::ReaderSummaryView;
 use crate::telemetry::reader::parser::ReaderBeaconFrame;
 use crate::telemetry::realtime_metrics::{
@@ -6,8 +10,9 @@ use crate::telemetry::realtime_metrics::{
     SignalBandsBuilder, SlidingDropWindow, format_rate_ppm, pct_u8,
 };
 use crate::telemetry::registry::{
-    CompactRssi, RssiBucketPoint, RssiChartSeriesPayload, ScannerRssiCurve, expand_rssi_ring,
-    format_local_ms, rssi_bars, rssi_tone, sample_window_slot,
+    CompactRssi, PinnedRawStore, RawRssiSample, RssiBucketPoint, RssiChartSeriesPayload,
+    ScannerRssiCurve, expand_rssi_ring, format_local_ms, has_visible_rssi, rssi_bars, rssi_tone,
+    sample_window_slot,
 };
 use crate::telemetry::ring_buffer::CircularRingBuffer;
 use crate::telemetry::types::DropReason;
@@ -25,6 +30,7 @@ const MAX_DROPPED_TAIL: usize = 10;
 const ACTIVE_READER_WINDOW_MS: u64 = 5_000;
 const RSSI_10S_BUCKETS: usize = 41;
 const RSSI_60S_BUCKETS: usize = 61;
+pub const WEAK_SIGNAL_THRESHOLD_DBM: i8 = -85;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ReaderBeaconKey {
@@ -102,6 +108,7 @@ pub struct ReaderSighting {
     last_60s_ms: u64,
     pub rssi_10s: CircularRingBuffer<CompactRssi>,
     pub rssi_60s: CircularRingBuffer<CompactRssi>,
+    pub sec_history: SecRssiHistory,
 }
 
 impl ReaderSighting {
@@ -126,6 +133,7 @@ impl ReaderSighting {
             last_60s_ms: now_ms,
             rssi_10s: CircularRingBuffer::new(RSSI_10S_BUCKETS),
             rssi_60s: CircularRingBuffer::new(RSSI_60S_BUCKETS),
+            sec_history: SecRssiHistory::new(rssi, now_ms),
         };
         s.rssi_10s.push(CompactRssi::from_option(Some(rssi)));
         s.rssi_60s.push(CompactRssi::from_option(Some(rssi)));
@@ -145,6 +153,7 @@ impl ReaderSighting {
         self.acc_250_cnt = self.acc_250_cnt.saturating_add(1);
         self.acc_1s_sum = self.acc_1s_sum.saturating_add(i32::from(rssi));
         self.acc_1s_cnt = self.acc_1s_cnt.saturating_add(1);
+        self.sec_history.record_packet(rssi);
     }
 
     fn sample_250ms(&mut self, now_ms: u64) {
@@ -169,6 +178,7 @@ impl ReaderSighting {
         );
         self.last_60s_ms = now_ms;
         self.rssi_60s.push(CompactRssi::from_option(rssi));
+        self.sec_history.commit_second(now_ms);
     }
 }
 
@@ -285,6 +295,7 @@ pub struct ReaderBeaconRegistry {
     entries: DashMap<ReaderBeaconKey, ReaderUniqueEntry, RandomState>,
     fifo_tail: Mutex<CircularRingBuffer<ReaderFifoItem>>,
     dropped_tail: Mutex<CircularRingBuffer<ReaderDroppedItem>>,
+    pinned_raw: PinnedRawStore<ReaderBeaconKey>,
     global_drops: SlidingDropWindow,
     total_received: AtomicU64,
     total_accepted: AtomicU64,
@@ -299,12 +310,57 @@ impl ReaderBeaconRegistry {
             entries: DashMap::with_capacity_and_hasher(128, RandomState::new()),
             fifo_tail: Mutex::new(CircularRingBuffer::new(MAX_FIFO_TAIL)),
             dropped_tail: Mutex::new(CircularRingBuffer::new(MAX_DROPPED_TAIL)),
+            pinned_raw: PinnedRawStore::new(),
             global_drops: SlidingDropWindow::default(),
             total_received: AtomicU64::new(0),
             total_accepted: AtomicU64::new(0),
             seq_counter: AtomicU64::new(0),
             next_discovery_seq: AtomicU64::new(0),
             max_unique_devices: max_unique_devices.max(32),
+        }
+    }
+
+    pub fn pin_raw_rssi(&self, key: ReaderBeaconKey) {
+        self.pinned_raw.pin(key);
+    }
+
+    pub fn unpin_raw_rssi(&self, key: ReaderBeaconKey) {
+        self.pinned_raw.unpin(key);
+    }
+
+    pub fn snapshot_raw_rssi(
+        &self,
+        key: ReaderBeaconKey,
+        window_sec: u8,
+        scope: Option<&str>,
+        overlay_all: bool,
+        now_ms: u64,
+    ) -> Vec<RawRssiSample> {
+        match (overlay_all, scope) {
+            (true, _) => self
+                .pinned_raw
+                .snapshot_window(key, now_ms, window_sec, |_| true),
+            (false, Some(code)) => self
+                .pinned_raw
+                .snapshot_window(key, now_ms, window_sec, |s| s.node_id.as_str() == code),
+            (false, None) => {
+                let all = self
+                    .pinned_raw
+                    .snapshot_window(key, now_ms, window_sec, |_| true);
+                if all.is_empty() {
+                    return all;
+                }
+                let target = self
+                    .entries
+                    .get(&key)
+                    .map(|e| e.strongest_reader.clone())
+                    .filter(|strong| all.iter().any(|s| s.node_id == strong))
+                    .or_else(|| all.last().map(|s| s.node_id.clone()));
+                match target {
+                    Some(code) => all.into_iter().filter(|s| s.node_id == code).collect(),
+                    None => all,
+                }
+            }
         }
     }
 
@@ -393,6 +449,9 @@ impl ReaderBeaconRegistry {
                 ReaderSighting::new(frame.reader_code.clone(), frame.rssi, now_ms),
             );
         }
+
+        self.pinned_raw
+            .record(key, frame.reader_code.clone(), frame.rssi, now_ms);
 
         recompute_strongest_reader(&mut entry, now_ms);
     }
@@ -584,6 +643,19 @@ impl ReaderBeaconRegistry {
         (cnt > 0).then(|| (sum / cnt) as i32)
     }
 
+    pub fn weak_signal_count(&self, scope: Option<&str>, threshold_dbm: i8) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                let rssi = match scope {
+                    None => Some(entry.best_active_rssi),
+                    Some(code) => entry.by_reader.get(code).map(|s| s.last_rssi),
+                };
+                rssi.is_some_and(|r| r <= threshold_dbm)
+            })
+            .count()
+    }
+
     pub fn contains_key_in_scope(&self, key: ReaderBeaconKey, scope: Option<&str>) -> bool {
         let Some(entry) = self.entries.get(&key) else {
             return false;
@@ -764,21 +836,44 @@ impl ReaderBeaconRegistry {
             };
         };
 
-        let mut sightings: Vec<&ReaderSighting> = entry.by_reader.values().collect();
+        let mut sightings: Vec<&ReaderSighting> = entry
+            .by_reader
+            .values()
+            .filter(|s| {
+                let ring = if is_fast { &s.rssi_10s } else { &s.rssi_60s };
+                has_visible_rssi(ring, visible_slots)
+            })
+            .collect();
         let mut selected: Vec<&ReaderSighting> = match (overlay_all, scope) {
             (false, Some(code)) => sightings
                 .into_iter()
                 .filter(|s| s.reader_code == code)
                 .take(1)
                 .collect(),
-            (false, None) => sightings
-                .into_iter()
-                .filter(|s| s.reader_code == entry.strongest_reader)
-                .take(1)
-                .collect(),
+            (false, None) => {
+                if let Some(strong) = sightings
+                    .iter()
+                    .copied()
+                    .find(|s| s.reader_code == entry.strongest_reader)
+                {
+                    vec![strong]
+                } else {
+                    sightings
+                        .into_iter()
+                        .max_by_key(|s| s.last_seen_ms)
+                        .into_iter()
+                        .collect()
+                }
+            }
             (true, _) => {
-                sightings.sort_by_key(|a| (std::cmp::Reverse(a.pkt_count), a.reader_code.clone()));
-                sightings.into_iter().take(4).collect()
+                sightings.sort_by_key(|a| {
+                    (
+                        std::cmp::Reverse(a.last_rssi),
+                        std::cmp::Reverse(a.pkt_count),
+                        a.reader_code.clone(),
+                    )
+                });
+                sightings.into_iter().take(5).collect()
             }
         };
         selected.sort_by(|a, b| a.reader_code.cmp(&b.reader_code));
@@ -790,7 +885,7 @@ impl ReaderBeaconRegistry {
         let mut all_cnt: i64 = 0;
         let mut primary_last: Option<i8> = None;
 
-        for (idx, s) in selected.into_iter().enumerate() {
+        for s in selected {
             let pts: Vec<RssiBucketPoint> = if is_fast {
                 expand_rssi_ring(&s.rssi_10s, s.last_10s_ms, 250)
             } else {
@@ -802,7 +897,8 @@ impl ReaderBeaconRegistry {
             let mut win_cnt: i64 = 0;
             let mut last_valid: Option<i8> = None;
 
-            for p in &pts {
+            let vis_start = pts.len().saturating_sub(visible_slots);
+            for p in &pts[vis_start..] {
                 if let Some(val) = p.rssi {
                     last_valid = Some(val);
                     win_min = Some(win_min.map_or(val, |m| m.min(val)));
@@ -810,6 +906,9 @@ impl ReaderBeaconRegistry {
                     win_sum += i64::from(val);
                     win_cnt += 1;
                 }
+            }
+            if win_cnt == 0 {
+                continue;
             }
 
             if primary_last.is_none() {
@@ -823,15 +922,11 @@ impl ReaderBeaconRegistry {
             }
             all_sum += win_sum;
             all_cnt += win_cnt;
-            let avg = if win_cnt > 0 {
-                (win_sum / win_cnt) as i32
-            } else {
-                i32::from(s.last_rssi)
-            };
+            let avg = (win_sum / win_cnt) as i32;
 
             curves.push(ScannerRssiCurve {
                 gateway_key: s.reader_code.to_string(),
-                color_index: idx,
+                color_index: curves.len(),
                 points: pts,
                 last_rssi: last_valid.unwrap_or(s.last_rssi),
                 min_rssi: win_min.unwrap_or(s.min_rssi),
@@ -851,6 +946,59 @@ impl ReaderBeaconRegistry {
             avg_rssi: (all_cnt > 0).then(|| (all_sum / all_cnt) as i32),
             curves,
         }
+    }
+
+    pub fn build_proximity_series(
+        &self,
+        key: ReaderBeaconKey,
+        scope: Option<&str>,
+        overlay_all: bool,
+        cfg: ProximityConfig,
+    ) -> ProximitySeriesPayload {
+        let Some(entry) = self.entries.get(&key) else {
+            return evaluate_proximity_series(key.to_string(), Vec::new(), cfg);
+        };
+
+        let sightings: Vec<&ReaderSighting> = entry
+            .by_reader
+            .values()
+            .filter(|s| has_visible_rssi(&s.rssi_60s, PROX_HISTORY_SLOTS))
+            .collect();
+        let selected: Vec<&ReaderSighting> = match (overlay_all, scope) {
+            (false, Some(code)) => sightings
+                .into_iter()
+                .filter(|s| s.reader_code == code)
+                .take(1)
+                .collect(),
+            (false, None) => {
+                if let Some(strong) = sightings
+                    .iter()
+                    .copied()
+                    .find(|s| s.reader_code == entry.strongest_reader)
+                {
+                    vec![strong]
+                } else {
+                    sightings
+                        .into_iter()
+                        .max_by_key(|s| s.last_seen_ms)
+                        .into_iter()
+                        .collect()
+                }
+            }
+            (true, _) => sightings,
+        };
+
+        let inputs = selected
+            .into_iter()
+            .map(|s| {
+                (
+                    s.reader_code.to_string(),
+                    s.sec_history.buckets_oldest_first(),
+                    s.sec_history.last_ts_ms(),
+                )
+            })
+            .collect();
+        evaluate_proximity_series(key.to_string(), inputs, cfg)
     }
 
     pub fn export_snapshot(&self, scope: Option<&str>) -> Vec<ReaderUniqueEntry> {
@@ -874,6 +1022,7 @@ impl ReaderBeaconRegistry {
         self.entries.clear();
         self.fifo_tail.lock().clear();
         self.dropped_tail.lock().clear();
+        self.pinned_raw.clear_samples();
         self.global_drops.reset();
         self.total_received.store(0, Ordering::Relaxed);
         self.total_accepted.store(0, Ordering::Relaxed);

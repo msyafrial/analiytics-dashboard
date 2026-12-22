@@ -94,6 +94,11 @@ export class RssiOverlayCanvas {
     this.requestDraw();
   }
 
+  setWindow(windowSec: number): void {
+    this.trackedWin = windowSec <= 10 ? 10 : 60;
+    this.requestDraw();
+  }
+
   requestDraw(): void {
     this.scheduleFrame();
   }
@@ -216,12 +221,23 @@ export class RssiOverlayCanvas {
       ctx.fillText(String(dbm), PAD_L - 7, y);
     }
 
-    for (let i = 0; i <= 6; i++) {
-      const x = PAD_L + (plotW * i) / 6;
+    const winSec = this.series?.window_sec ?? this.trackedWin;
+    const xLabels =
+      winSec <= 10
+        ? ['-10s', '-7.5s', '-5s', '-2.5s', 'Now']
+        : ['-60s', '-45s', '-30s', '-15s', 'Now'];
+    ctx.textBaseline = 'middle';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.fillStyle = muted;
+    ctx.strokeStyle = border;
+    for (let i = 0; i <= 4; i++) {
+      const x = PAD_L + (plotW * i) / 4;
       ctx.beginPath();
       ctx.moveTo(x, PAD_T);
       ctx.lineTo(x, PAD_T + plotH);
       ctx.stroke();
+      ctx.textAlign = i === 0 ? 'left' : i === 4 ? 'right' : 'center';
+      ctx.fillText(xLabels[i], x, PAD_T + plotH + 14);
     }
 
     if (!this.series || this.series.curves.length === 0) {

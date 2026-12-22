@@ -8,8 +8,12 @@
     <strong class="kpi-val mono-num">{{ kpi.unique_beacons|format_num }}</strong>
   </article>
   <article class="kpi-card">
-    <span class="kpi-label">Acceptance (60s)</span>
-    <strong class="kpi-val mono-num {{ kpi.acceptance_tone }}">{{ kpi.acceptance_rate }}</strong>
+    <span class="kpi-label">Low Battery (≤50%)</span>
+    {% if kpi.battery_reported > 0 %}
+    <strong class="kpi-val mono-num {{ kpi.low_battery_tone }}">{{ kpi.low_battery_count|format_num }}<span class="kpi-sub-val"> / {{ kpi.battery_reported|format_num }}</span></strong>
+    {% else %}
+    <strong class="kpi-val mono-num">--</strong>
+    {% endif %}
   </article>
   <article class="kpi-card">
     <span class="kpi-label">Throughput</span>

@@ -1,5 +1,6 @@
 import '../css/app.css';
 import { PerfChartCanvas } from './canvas_perf';
+import { ProximityChartCanvas } from './canvas_proximity';
 import { RssiOverlayCanvas } from './canvas_rssi';
 import { setupMacCombobox } from './combobox';
 import { setupCommandPalette } from './command_palette';
@@ -52,13 +53,14 @@ function toggleTheme(onRedraw: () => void): void {
   });
 }
 
-function updateExportLinks(scope: string, mac: string, win: number): void {
+function updateExportLinks(scope: string, mac: string, win: number, overlayAll = true): void {
   document.querySelectorAll<HTMLAnchorElement>('[data-export-base]').forEach((a) => {
     const base = a.dataset.exportBase ?? '';
     const qs = new URLSearchParams();
     if (scope && scope !== 'all') qs.set('scope', scope);
     if (mac) qs.set('mac', mac);
     qs.set('window', String(win));
+    if (a.dataset.exportOverlay === 'true') qs.set('overlay', String(overlayAll));
     a.href = `${base}?${qs.toString()}`;
   });
 }
@@ -69,6 +71,7 @@ function bootDashboard(): void {
 
   let perfChart: PerfChartCanvas | null = null;
   let rssiChart: RssiOverlayCanvas | null = null;
+  let proxChart: ProximityChartCanvas | null = null;
   let activeScope = 'all';
   let activeMac = '';
   let activeWin = 60;
@@ -77,6 +80,7 @@ function bootDashboard(): void {
   const redrawCharts = () => {
     perfChart?.requestDraw();
     rssiChart?.requestDraw();
+    proxChart?.requestDraw();
   };
 
   document.addEventListener('click', (ev) => {
@@ -128,6 +132,18 @@ function bootDashboard(): void {
     document.getElementById('rssiChartTooltip'),
     rssiEmptyText,
   );
+  const proxEl = document.getElementById('proxChartCanvas') as HTMLCanvasElement | null;
+  if (proxEl) {
+    proxChart = new ProximityChartCanvas(
+      proxEl,
+      document.getElementById('proxStatsStrip'),
+      document.getElementById('proxChartTooltip'),
+      document.getElementById('proxNodesTable'),
+      rssiEmptyText,
+      proxEl.dataset.nodeLabel ?? 'Nearest',
+      proxEl.dataset.nodeCol ?? 'Reader ID',
+    );
+  }
 
   const client = new TelemetrySocketClient((msg) => {
     if (msg.kind === 'toast' && msg.message) {
@@ -135,6 +151,7 @@ function bootDashboard(): void {
       return;
     }
     if (msg.perf_60s) perfChart?.update(msg.perf_60s);
+    if (msg.proximity_series !== undefined) proxChart?.update(msg.proximity_series);
     if (msg.rssi_series !== undefined) {
       rssiChart?.update(msg.rssi_series);
       const macInput = document.getElementById('macSearchInput') as HTMLInputElement | null;
@@ -144,22 +161,56 @@ function bootDashboard(): void {
           if (macInput && document.activeElement !== macInput) {
             macInput.value = activeMac;
           }
+          updateExportLinks(activeScope, activeMac, activeWin, overlayAll);
         }
       } else if (activeMac && msg.rssi_series === null) {
         activeMac = '';
         if (macInput && document.activeElement !== macInput) {
           macInput.value = '';
         }
+        updateExportLinks(activeScope, activeMac, activeWin, overlayAll);
       }
     }
     if (msg.active_scope) {
       activeScope = msg.active_scope;
-      updateExportLinks(activeScope, activeMac, activeWin);
+      updateExportLinks(activeScope, activeMac, activeWin, overlayAll);
     }
   }, wsEndpoint);
   client.connect();
 
   setupMacCombobox(client);
+
+  const proxWinInput = document.getElementById('proxWindowInput') as HTMLInputElement | null;
+  const proxHystInput = document.getElementById('proxHystInput') as HTMLInputElement | null;
+  const proxConfirmInput = document.getElementById('proxConfirmInput') as HTMLInputElement | null;
+  const proxFastInput = document.getElementById('proxFastInput') as HTMLInputElement | null;
+  let proxTimer: number | null = null;
+  const sendProxParams = () => {
+    if (proxTimer !== null) {
+      window.clearTimeout(proxTimer);
+      proxTimer = null;
+    }
+    const clamp = (val: number, min: number, max: number, fallback: number) =>
+      Number.isFinite(val) ? Math.min(max, Math.max(min, val)) : fallback;
+    const w = Math.round(clamp(Number(proxWinInput?.value ?? 5), 1, 15, 5));
+    const h = Math.round(clamp(Number(proxHystInput?.value ?? 2.5), 0, 15, 2.5) * 10) / 10;
+    const c = Math.round(clamp(Number(proxConfirmInput?.value ?? 2), 1, 10, 2));
+    const f = Math.round(clamp(Number(proxFastInput?.value ?? 8), 2, 25, 8) * 10) / 10;
+    client.sendIntent({
+      prox_window_sec: w,
+      prox_hysteresis_db: h,
+      prox_confirm_sec: c,
+      prox_fast_switch_db: f,
+    });
+  };
+  for (const el of [proxWinInput, proxHystInput, proxConfirmInput, proxFastInput]) {
+    if (!el) continue;
+    el.addEventListener('input', () => {
+      if (proxTimer !== null) window.clearTimeout(proxTimer);
+      proxTimer = window.setTimeout(sendProxParams, 120);
+    });
+    el.addEventListener('change', sendProxParams);
+  }
 
   const filterDrawer = document.getElementById('filterDrawerBackdrop');
   const openFilters = () => {
@@ -173,7 +224,7 @@ function bootDashboard(): void {
   document.addEventListener('cubeacon:mac-changed', (ev) => {
     const custom = ev as CustomEvent<string>;
     activeMac = custom.detail ?? '';
-    updateExportLinks(activeScope, activeMac, activeWin);
+    updateExportLinks(activeScope, activeMac, activeWin, overlayAll);
   });
 
   const searchInput = document.getElementById('inspectorSearchInput') as HTMLInputElement | null;
@@ -438,7 +489,8 @@ function bootDashboard(): void {
       document.querySelectorAll<HTMLElement>('[data-act="rssi-window"]').forEach((b) => {
         b.classList.toggle('is-active', b === winBtn);
       });
-      updateExportLinks(activeScope, activeMac, activeWin);
+      rssiChart?.setWindow(activeWin);
+      updateExportLinks(activeScope, activeMac, activeWin, overlayAll);
       client.sendIntent({ rssi_window_sec: activeWin });
       return;
     }
@@ -448,6 +500,7 @@ function bootDashboard(): void {
       overlayAll = !overlayAll;
       overlayBtn.classList.toggle('is-active', overlayAll);
       overlayBtn.textContent = overlayAll ? overlayDefaultLabel : 'Active Scope Only';
+      updateExportLinks(activeScope, activeMac, activeWin, overlayAll);
       client.sendIntent({ rssi_overlay_all: overlayAll });
       return;
     }
@@ -455,7 +508,7 @@ function bootDashboard(): void {
     const focusBtn = target.closest<HTMLElement>('[data-act="scope-set"]');
     if (focusBtn?.dataset.scope) {
       activeScope = focusBtn.dataset.scope;
-      updateExportLinks(activeScope, activeMac, activeWin);
+      updateExportLinks(activeScope, activeMac, activeWin, overlayAll);
       client.setPendingScope(activeScope);
       client.sendIntent({ scope: focusBtn.dataset.scope });
       return;

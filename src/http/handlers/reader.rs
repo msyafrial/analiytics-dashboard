@@ -1,6 +1,6 @@
 use crate::app::TelemetryRuntime;
 use crate::export::csv_exporter::stream_reader_beacons_csv;
-use crate::export::xlsx_exporter::build_reader_workbook;
+use crate::export::xlsx_exporter::{build_reader_rssi_only_workbook, build_reader_workbook};
 use crate::http::handlers::ws::is_origin_allowed;
 use crate::http::handlers::{app_fail, record_audit};
 use crate::models::User;
@@ -32,6 +32,7 @@ pub struct ReaderExportParams {
     pub scope: Option<String>,
     pub mac: Option<String>,
     pub window: Option<u8>,
+    pub overlay: Option<bool>,
 }
 
 pub async fn index(
@@ -246,6 +247,55 @@ pub async fn export_xlsx(
     let body_stream = futures_util::stream::once(async move { bytes::Bytes::from(bytes) });
     Ok(Download::stream(
         "cubeacon-reader-telemetry.xlsx",
+        body_stream,
+    ))
+}
+
+pub async fn export_rssi_xlsx(
+    Authenticated(user): Authenticated<User>,
+    headers: HeaderMap,
+    runtime: Inject<Arc<TelemetryRuntime>>,
+    Query(params): Query<ReaderExportParams>,
+) -> laravel::Result<Download> {
+    let scope = params
+        .scope
+        .as_deref()
+        .and_then(parse_reader_scope)
+        .map(|s| s.to_string());
+    let target_key = params.mac.as_deref().and_then(ReaderBeaconKey::parse);
+    let window_sec = params
+        .window
+        .map(|w| if w <= 10 { 10 } else { 60 })
+        .unwrap_or(60);
+    let overlay_all = params.overlay.unwrap_or(true);
+
+    record_audit(
+        Some(&user),
+        "reader_telemetry.export_rssi_xlsx",
+        "reader_fleet",
+        scope.as_deref().unwrap_or("all"),
+        json!({ "scope": params.scope, "beacon": params.mac, "window": window_sec, "overlay": overlay_all }),
+        Some(&headers),
+    )
+    .await;
+
+    let registry = Arc::clone(&runtime.reader.registry);
+    let bytes = tokio::task::spawn_blocking(move || {
+        build_reader_rssi_only_workbook(
+            &registry,
+            scope.as_deref(),
+            target_key,
+            window_sec,
+            overlay_all,
+        )
+    })
+    .await
+    .map_err(|e| app_fail(e.to_string()))?
+    .map_err(app_fail)?;
+
+    let body_stream = futures_util::stream::once(async move { bytes::Bytes::from(bytes) });
+    Ok(Download::stream(
+        "cubeacon-reader-rssi-chart.xlsx",
         body_stream,
     ))
 }

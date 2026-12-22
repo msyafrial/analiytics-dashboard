@@ -19,6 +19,10 @@ pub fn routes(route: &mut Router) {
         auth.post("/reader/filters/reset", handlers::reader::reset);
         auth.get("/reader/export/beacons.csv", handlers::reader::export_csv);
         auth.get("/reader/export/beacons.xlsx", handlers::reader::export_xlsx);
+        auth.get(
+            "/reader/export/rssi.xlsx",
+            handlers::reader::export_rssi_xlsx,
+        );
 
         auth.get("/brokers", handlers::brokers::index);
         auth.post("/brokers", handlers::brokers::store);
@@ -38,6 +42,7 @@ pub fn routes(route: &mut Router) {
 
         auth.get("/export/beacons.csv", handlers::exports::csv);
         auth.get("/export/beacons.xlsx", handlers::exports::xlsx);
+        auth.get("/export/rssi.xlsx", handlers::exports::rssi_xlsx);
 
         auth.get("/audit", handlers::audit::index);
     });

@@ -788,3 +788,497 @@ fn caps_per_beacon_sightings_to_top_16_gateways() {
         GatewayId::parse("gw-24").unwrap(),
     )));
 }
+
+#[test]
+fn counts_low_battery_beacons_up_to_50_percent_and_preserves_multislot_battery() {
+    use app::telemetry::ble_decoder::parse_battery_pct;
+
+    assert_eq!(parse_battery_pct("50%"), Some(50));
+    assert_eq!(parse_battery_pct("51%"), Some(51));
+    assert_eq!(parse_battery_pct("0%"), Some(0));
+    assert_eq!(parse_battery_pct("100%"), Some(100));
+    assert_eq!(parse_battery_pct("255%"), None);
+    assert_eq!(parse_battery_pct("2600 mV (50%)"), Some(50));
+    assert_eq!(parse_battery_pct("2500 mV"), Some(38));
+    assert_eq!(parse_battery_pct("3000 mV"), Some(100));
+    assert_eq!(parse_battery_pct("-"), None);
+
+    let gw_a = GatewayKey::new(
+        TopicPrefix::parse("ar").unwrap(),
+        GatewayId::parse("gw-a").unwrap(),
+    );
+    let gw_b = GatewayKey::new(
+        TopicPrefix::parse("ar").unwrap(),
+        GatewayId::parse("gw-b").unwrap(),
+    );
+    let registry = BeaconRegistry::new(64);
+
+    let mut minew_50 =
+        frame_with_ad("0201060303F1FF1716CB10023FA31833944199A8730C7C1AEC032004FDC532");
+    minew_50.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    registry.record_accepted(&gw_a, &minew_50, decode_ble_frame(&minew_50), 1_000);
+
+    let mut apple_same_mac =
+        frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C5");
+    apple_same_mac.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    registry.record_accepted(
+        &gw_a,
+        &apple_same_mac,
+        decode_ble_frame(&apple_same_mac),
+        1_200,
+    );
+
+    let mut minew_100 =
+        frame_with_ad("0201060303F1FF1716CB10023FA31833944199A8730C7C1AEC032004FDC564");
+    minew_100.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    registry.record_accepted(&gw_a, &minew_100, decode_ble_frame(&minew_100), 1_300);
+    registry.record_accepted(&gw_b, &minew_100, decode_ble_frame(&minew_100), 1_350);
+
+    let mut ht_20 = frame_with_ad("0201060303E1FF1016E1FFA1011419734864009078563412");
+    ht_20.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x03]);
+    registry.record_accepted(&gw_b, &ht_20, decode_ble_frame(&ht_20), 1_400);
+
+    let mut apple_only =
+        frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C5");
+    apple_only.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x04]);
+    registry.record_accepted(&gw_a, &apple_only, decode_ble_frame(&apple_only), 1_500);
+
+    let mut eddy_2500 = frame_with_ad("0201060303AAFE1116AAFE200009C41900000000010000000A");
+    eddy_2500.mac = MacAddress([0xAA, 0x00, 0x00, 0x00, 0x00, 0x05]);
+    registry.record_accepted(&gw_a, &eddy_2500, decode_ble_frame(&eddy_2500), 1_600);
+
+    let all_batt = registry.battery_summary(&[], 50);
+    assert_eq!(all_batt.reported_count, 4);
+    assert_eq!(all_batt.low_count, 3);
+    assert_eq!(all_batt.critical_count, 1);
+    assert_eq!(all_batt.tone(), "tone-bad");
+
+    let gw_a_batt = registry.battery_summary(std::slice::from_ref(&gw_a), 50);
+    assert_eq!(gw_a_batt.reported_count, 3);
+    assert_eq!(gw_a_batt.low_count, 2);
+    assert_eq!(gw_a_batt.critical_count, 0);
+    assert_eq!(gw_a_batt.tone(), "tone-warn");
+
+    let gw_b_batt = registry.battery_summary(std::slice::from_ref(&gw_b), 50);
+    assert_eq!(gw_b_batt.reported_count, 2);
+    assert_eq!(gw_b_batt.low_count, 1);
+    assert_eq!(gw_b_batt.critical_count, 1);
+    assert_eq!(gw_b_batt.tone(), "tone-bad");
+
+    let rdr_reg = ReaderBeaconRegistry::new(64);
+    rdr_reg.record_accepted(
+        &ReaderBeaconFrame {
+            reader_code: "rdr001".into(),
+            major: 100,
+            minor: 1,
+            rssi: -85,
+        },
+        2_000,
+    );
+    rdr_reg.record_accepted(
+        &ReaderBeaconFrame {
+            reader_code: "rdr002".into(),
+            major: 100,
+            minor: 2,
+            rssi: -86,
+        },
+        2_000,
+    );
+    rdr_reg.record_accepted(
+        &ReaderBeaconFrame {
+            reader_code: "rdr001".into(),
+            major: 100,
+            minor: 3,
+            rssi: -84,
+        },
+        2_000,
+    );
+    assert_eq!(rdr_reg.weak_signal_count(None, -85), 2);
+    assert_eq!(rdr_reg.weak_signal_count(Some("rdr001"), -85), 1);
+    assert_eq!(rdr_reg.weak_signal_count(Some("rdr002"), -85), 1);
+}
+
+#[test]
+fn excludes_silent_gateways_and_readers_from_rssi_series_windows() {
+    let gw_active = GatewayKey::new(
+        TopicPrefix::parse("ar").unwrap(),
+        GatewayId::parse("gw-active").unwrap(),
+    );
+    let gw_silent = GatewayKey::new(
+        TopicPrefix::parse("ar").unwrap(),
+        GatewayId::parse("gw-silent").unwrap(),
+    );
+    let mac = MacAddress([0xAA, 0xBB, 0xCC, 0x00, 0x11, 0x22]);
+    let mut frame = frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C5");
+    frame.mac = mac;
+
+    let reg = BeaconRegistry::new(64);
+    frame.rssi = RssiDbm(-72);
+    reg.record_accepted(&gw_active, &frame, decode_ble_frame(&frame), 1_000);
+    frame.rssi = RssiDbm(-60);
+    reg.record_accepted(&gw_silent, &frame, decode_ble_frame(&frame), 1_000);
+
+    let rdr_reg = ReaderBeaconRegistry::new(64);
+    let rdr_key = ReaderBeaconKey {
+        major: 800,
+        minor: 1297,
+    };
+    rdr_reg.record_accepted(
+        &ReaderBeaconFrame {
+            reader_code: "1e43f4".into(),
+            major: rdr_key.major,
+            minor: rdr_key.minor,
+            rssi: -72,
+        },
+        1_000,
+    );
+    rdr_reg.record_accepted(
+        &ReaderBeaconFrame {
+            reader_code: "4c679e".into(),
+            major: rdr_key.major,
+            minor: rdr_key.minor,
+            rssi: -60,
+        },
+        1_000,
+    );
+
+    for tick in 1..=60u64 {
+        let now_ms = 1_000 + tick * 250;
+        frame.rssi = RssiDbm(-72);
+        reg.record_accepted(&gw_active, &frame, decode_ble_frame(&frame), now_ms);
+        rdr_reg.record_accepted(
+            &ReaderBeaconFrame {
+                reader_code: "1e43f4".into(),
+                major: rdr_key.major,
+                minor: rdr_key.minor,
+                rssi: -72,
+            },
+            now_ms,
+        );
+        reg.sample_rssi_tick(tick, now_ms);
+        rdr_reg.sample_rssi_tick(tick, now_ms);
+    }
+
+    let gw_10s = reg.build_rssi_series(mac, 10, &[]);
+    assert_eq!(gw_10s.curves.len(), 1);
+    assert_eq!(gw_10s.curves[0].gateway_key, "ar/gw-active");
+    assert_eq!(gw_10s.curves[0].color_index, 0);
+    assert_eq!(reg.build_rssi_series(mac, 60, &[]).curves.len(), 2);
+
+    let rdr_10s = rdr_reg.build_rssi_series(rdr_key, 10, None, true);
+    assert_eq!(rdr_10s.curves.len(), 1);
+    assert_eq!(rdr_10s.curves[0].gateway_key, "1e43f4");
+    assert_eq!(rdr_10s.curves[0].color_index, 0);
+    assert_eq!(
+        rdr_reg
+            .build_rssi_series(rdr_key, 60, None, true)
+            .curves
+            .len(),
+        2
+    );
+
+    for tick in 61..=280u64 {
+        let now_ms = 1_000 + tick * 250;
+        frame.rssi = RssiDbm(-72);
+        reg.record_accepted(&gw_active, &frame, decode_ble_frame(&frame), now_ms);
+        rdr_reg.record_accepted(
+            &ReaderBeaconFrame {
+                reader_code: "1e43f4".into(),
+                major: rdr_key.major,
+                minor: rdr_key.minor,
+                rssi: -72,
+            },
+            now_ms,
+        );
+        reg.sample_rssi_tick(tick, now_ms);
+        rdr_reg.sample_rssi_tick(tick, now_ms);
+    }
+
+    let gw_60s = reg.build_rssi_series(mac, 60, &[]);
+    assert_eq!(gw_60s.curves.len(), 1);
+    assert_eq!(gw_60s.curves[0].gateway_key, "ar/gw-active");
+    assert_eq!(gw_60s.curves[0].color_index, 0);
+
+    let rdr_60s = rdr_reg.build_rssi_series(rdr_key, 60, None, true);
+    assert_eq!(rdr_60s.curves.len(), 1);
+    assert_eq!(rdr_60s.curves[0].gateway_key, "1e43f4");
+    assert_eq!(rdr_60s.curves[0].color_index, 0);
+
+    let rdr_60s_single = rdr_reg.build_rssi_series(rdr_key, 60, None, false);
+    assert_eq!(rdr_60s_single.curves.len(), 1);
+    assert_eq!(rdr_60s_single.curves[0].gateway_key, "1e43f4");
+}
+
+#[test]
+fn records_full_raw_mqtt_samples_only_for_pinned_beacon_with_refcount_and_window() {
+    let gw_a = GatewayKey::new(
+        TopicPrefix::parse("ar").unwrap(),
+        GatewayId::parse("gw-a").unwrap(),
+    );
+    let gw_b = GatewayKey::new(
+        TopicPrefix::parse("ar").unwrap(),
+        GatewayId::parse("gw-b").unwrap(),
+    );
+    let mac = MacAddress([0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33]);
+    let mut frame = frame_with_ad("0201061AFF4C000215FDA50693A4E24FB1AFCFC6EB0764782527114CB9C5");
+    frame.mac = mac;
+
+    let reg = BeaconRegistry::new(64);
+    reg.record_accepted(&gw_a, &frame, decode_ble_frame(&frame), 1_000);
+    assert!(reg.snapshot_raw_rssi(mac, 60, &[], 1_000).is_empty());
+
+    reg.pin_raw_rssi(mac);
+    reg.pin_raw_rssi(mac);
+
+    let rdr_reg = ReaderBeaconRegistry::new(64);
+    let rdr_key = ReaderBeaconKey {
+        major: 800,
+        minor: 652,
+    };
+    rdr_reg.record_accepted(
+        &ReaderBeaconFrame {
+            reader_code: "1e43f4".into(),
+            major: rdr_key.major,
+            minor: rdr_key.minor,
+            rssi: -70,
+        },
+        1_000,
+    );
+    assert!(
+        rdr_reg
+            .snapshot_raw_rssi(rdr_key, 60, None, true, 1_000)
+            .is_empty()
+    );
+    rdr_reg.pin_raw_rssi(rdr_key);
+
+    for i in 0..5u64 {
+        let ts = 10_000 + i * 150;
+        let gw = if i % 2 == 0 { &gw_a } else { &gw_b };
+        let rssi = -60 - (i as i8);
+        frame.rssi = RssiDbm(rssi);
+        reg.record_accepted(gw, &frame, decode_ble_frame(&frame), ts);
+
+        let rdr = if i % 2 == 0 { "1e43f4" } else { "4c679e" };
+        rdr_reg.record_accepted(
+            &ReaderBeaconFrame {
+                reader_code: rdr.into(),
+                major: rdr_key.major,
+                minor: rdr_key.minor,
+                rssi,
+            },
+            ts,
+        );
+    }
+
+    let gw_all = reg.snapshot_raw_rssi(mac, 60, &[], 12_000);
+    assert_eq!(gw_all.len(), 5);
+    assert_eq!(
+        gw_all.iter().map(|s| s.rssi).collect::<Vec<_>>(),
+        vec![-60, -61, -62, -63, -64]
+    );
+    assert_eq!(
+        reg.snapshot_raw_rssi(mac, 60, std::slice::from_ref(&gw_a), 12_000)
+            .len(),
+        3
+    );
+
+    let rdr_all = rdr_reg.snapshot_raw_rssi(rdr_key, 60, None, true, 12_000);
+    assert_eq!(rdr_all.len(), 5);
+    assert_eq!(
+        rdr_reg
+            .snapshot_raw_rssi(rdr_key, 60, Some("4c679e"), false, 12_000)
+            .len(),
+        2
+    );
+    assert!(
+        !rdr_reg
+            .snapshot_raw_rssi(rdr_key, 60, None, false, 12_000)
+            .is_empty()
+    );
+
+    assert!(reg.snapshot_raw_rssi(mac, 10, &[], 22_000).is_empty());
+    assert_eq!(reg.snapshot_raw_rssi(mac, 60, &[], 22_000).len(), 5);
+
+    reg.unpin_raw_rssi(mac);
+    assert_eq!(reg.snapshot_raw_rssi(mac, 60, &[], 22_000).len(), 5);
+
+    frame.rssi = RssiDbm(-55);
+    reg.record_accepted(&gw_a, &frame, decode_ble_frame(&frame), 75_000);
+    let pruned = reg.snapshot_raw_rssi(mac, 60, &[], 75_000);
+    assert_eq!(pruned.len(), 1);
+    assert_eq!(pruned[0].rssi, -55);
+
+    reg.unpin_raw_rssi(mac);
+    assert!(reg.snapshot_raw_rssi(mac, 60, &[], 75_000).is_empty());
+
+    rdr_reg.unpin_raw_rssi(rdr_key);
+    assert!(
+        rdr_reg
+            .snapshot_raw_rssi(rdr_key, 60, None, true, 12_000)
+            .is_empty()
+    );
+}
+
+#[test]
+fn evaluates_1hz_sliding_window_proximity_with_adjustable_params() {
+    use app::telemetry::proximity::{ProximityConfig, SecBucket, evaluate_proximity_series};
+
+    let mut near_buckets = Vec::new();
+    let mut far_buckets = Vec::new();
+    for s in 0..60usize {
+        if s % 6 == 4 {
+            near_buckets.push(SecBucket { sum: -80, cnt: 1 });
+            far_buckets.push(SecBucket { sum: -75, cnt: 1 });
+        } else {
+            near_buckets.push(SecBucket { sum: -150, cnt: 2 });
+            far_buckets.push(SecBucket { sum: -162, cnt: 2 });
+        }
+    }
+
+    let stable = evaluate_proximity_series(
+        "800:635".into(),
+        vec![
+            ("4c65ea".into(), near_buckets.clone(), 60_000),
+            ("4c679e".into(), far_buckets.clone(), 60_000),
+        ],
+        ProximityConfig::default(),
+    );
+    assert_eq!(stable.current_winner.as_deref(), Some("4c65ea"));
+    assert_eq!(stable.switches_60s, 0);
+    assert_eq!(stable.config.window_sec, 5);
+    assert!(stable.runner_up_delta.unwrap_or(0.0) > 2.0);
+
+    let twitchy = evaluate_proximity_series(
+        "800:635".into(),
+        vec![
+            ("4c65ea".into(), near_buckets, 60_000),
+            ("4c679e".into(), far_buckets, 60_000),
+        ],
+        ProximityConfig {
+            window_sec: 1,
+            hysteresis_db: 0.0,
+            confirm_sec: 1,
+            fast_switch_db: 8.0,
+            stale_after_sec: 2,
+            stale_penalty_db: 3.0,
+        },
+    );
+    assert!(twitchy.switches_60s >= 10);
+
+    let mut move_a = Vec::new();
+    let mut move_b = Vec::new();
+    for s in 0..16usize {
+        if s < 10 {
+            move_a.push(SecBucket { sum: -68, cnt: 1 });
+            move_b.push(SecBucket { sum: -78, cnt: 1 });
+        } else {
+            move_a.push(SecBucket { sum: -78, cnt: 1 });
+            move_b.push(SecBucket { sum: -70, cnt: 1 });
+        }
+    }
+    let moved = evaluate_proximity_series(
+        "800:900".into(),
+        vec![
+            ("nodeA".into(), move_a, 16_000),
+            ("nodeB".into(), move_b, 16_000),
+        ],
+        ProximityConfig {
+            window_sec: 3,
+            hysteresis_db: 2.5,
+            confirm_sec: 2,
+            fast_switch_db: 12.0,
+            stale_after_sec: 2,
+            stale_penalty_db: 3.0,
+        },
+    );
+    assert_eq!(moved.current_winner.as_deref(), Some("nodeB"));
+    assert_eq!(moved.switches_60s, 1);
+
+    let mut fast_a = vec![SecBucket { sum: -70, cnt: 1 }; 10];
+    let mut fast_b = vec![SecBucket { sum: -80, cnt: 1 }; 10];
+    fast_a.push(SecBucket { sum: -88, cnt: 1 });
+    fast_b.push(SecBucket { sum: -62, cnt: 1 });
+    let fast = evaluate_proximity_series(
+        "800:901".into(),
+        vec![
+            ("nodeA".into(), fast_a, 11_000),
+            ("nodeB".into(), fast_b, 11_000),
+        ],
+        ProximityConfig {
+            window_sec: 1,
+            hysteresis_db: 2.5,
+            confirm_sec: 5,
+            fast_switch_db: 8.0,
+            stale_after_sec: 2,
+            stale_penalty_db: 3.0,
+        },
+    );
+    assert_eq!(fast.current_winner.as_deref(), Some("nodeB"));
+    assert_eq!(fast.switches_60s, 1);
+    assert!(fast.winners.last().is_some_and(|w| w.switched));
+}
+
+#[test]
+fn ranks_top5_strongest_rssi_on_chart_while_preserving_all_readers_in_table() {
+    use app::telemetry::proximity::ProximityConfig;
+
+    let rdr_reg = ReaderBeaconRegistry::new(64);
+    let key = ReaderBeaconKey {
+        major: 800,
+        minor: 777,
+    };
+
+    for tick in 1..=20u64 {
+        let now_ms = 1_000 + tick * 250;
+        for i in 1..=5u8 {
+            let code = format!("rdr-{i:02}");
+            let rssi = -83 + (i as i8) * 2;
+            for _ in 0..3 {
+                rdr_reg.record_accepted(
+                    &ReaderBeaconFrame {
+                        reader_code: code.as_str().into(),
+                        major: key.major,
+                        minor: key.minor,
+                        rssi,
+                    },
+                    now_ms,
+                );
+            }
+        }
+        for i in 6..=8u8 {
+            let code = format!("rdr-{i:02}");
+            let rssi = if i == 8 { -58 } else { -70 + (i as i8) };
+            rdr_reg.record_accepted(
+                &ReaderBeaconFrame {
+                    reader_code: code.as_str().into(),
+                    major: key.major,
+                    minor: key.minor,
+                    rssi,
+                },
+                now_ms,
+            );
+        }
+        rdr_reg.sample_rssi_tick(tick, now_ms);
+    }
+
+    let prox = rdr_reg.build_proximity_series(key, None, true, ProximityConfig::default());
+    assert_eq!(prox.current_winner.as_deref(), Some("rdr-08"));
+    assert_eq!(prox.curves.len(), 5);
+    assert!(prox.curves.iter().any(|c| c.node_id == "rdr-08"));
+    assert_eq!(prox.nodes.len(), 8);
+    assert_eq!(prox.nodes[0].node_id, "rdr-08");
+    assert!(prox.nodes[0].is_winner);
+    assert!(prox.nodes[0].color_index.is_some());
+    assert_eq!(
+        prox.nodes
+            .iter()
+            .filter(|n| n.color_index.is_some())
+            .count(),
+        5
+    );
+    assert!(prox.nodes[5..8].iter().all(|n| n.color_index.is_none()));
+
+    let rssi_60 = rdr_reg.build_rssi_series(key, 60, None, true);
+    assert_eq!(rssi_60.curves.len(), 5);
+    assert!(rssi_60.curves.iter().any(|c| c.gateway_key == "rdr-08"));
+}

@@ -1,6 +1,6 @@
 use crate::telemetry::aggregator::{PerfPoint, RateTracker, TelemetryAggregator};
 use crate::telemetry::reader::fleet::ReaderFleet;
-use crate::telemetry::reader::registry::ReaderBeaconRegistry;
+use crate::telemetry::reader::registry::{ReaderBeaconRegistry, WEAK_SIGNAL_THRESHOLD_DBM};
 use ahash::RandomState;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -13,8 +13,8 @@ pub struct ReaderKpiSnapshot {
     pub total_readers: usize,
     pub unique_beacons: usize,
     pub active_5s: usize,
-    pub acceptance_rate: String,
-    pub acceptance_tone: &'static str,
+    pub weak_signal_count: usize,
+    pub weak_signal_tone: &'static str,
     pub throughput_pps: u64,
     pub avg_pps_60s: u64,
     pub dropped_60s: u64,
@@ -81,6 +81,17 @@ impl ReaderAggregator {
             .map(|r| format!("{r} dBm"))
             .unwrap_or_else(|| String::from("--"));
         let active_5s = registry.active_5s_count(scope, now_ms);
+        let unique_beacons = registry.unique_count(scope);
+        let weak_signal_count = registry.weak_signal_count(scope, WEAK_SIGNAL_THRESHOLD_DBM);
+        let weak_signal_tone = if unique_beacons == 0 {
+            ""
+        } else if weak_signal_count == 0 {
+            "tone-good"
+        } else if weak_signal_count * 2 >= unique_beacons {
+            "tone-bad"
+        } else {
+            "tone-warn"
+        };
 
         match scope {
             None => {
@@ -90,10 +101,10 @@ impl ReaderAggregator {
                 ReaderKpiSnapshot {
                     active_readers: fleet.count_online(),
                     total_readers: fleet.count_total(),
-                    unique_beacons: registry.unique_count(None),
+                    unique_beacons,
                     active_5s,
-                    acceptance_rate: win.acceptance_label(),
-                    acceptance_tone: win.acceptance_tone(),
+                    weak_signal_count,
+                    weak_signal_tone,
                     throughput_pps: guard.last_pps,
                     avg_pps_60s: win.avg_pps_60s,
                     dropped_60s,
@@ -115,10 +126,10 @@ impl ReaderAggregator {
                 ReaderKpiSnapshot {
                     active_readers: usize::from(is_online),
                     total_readers: usize::from(summary.is_some()),
-                    unique_beacons: registry.unique_count(Some(code)),
+                    unique_beacons,
                     active_5s,
-                    acceptance_rate: win.acceptance_label(),
-                    acceptance_tone: win.acceptance_tone(),
+                    weak_signal_count,
+                    weak_signal_tone,
                     throughput_pps: cur_pps,
                     avg_pps_60s: win.avg_pps_60s,
                     dropped_60s,

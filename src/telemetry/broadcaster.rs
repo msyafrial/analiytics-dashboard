@@ -1,10 +1,12 @@
 use crate::telemetry::aggregator::TelemetryAggregator;
 use crate::telemetry::gateway_fleet::GatewayFleet;
 use crate::telemetry::reader::ReaderTelemetryState;
+use crate::telemetry::reader::registry::{ReaderBeaconKey, ReaderBeaconRegistry};
 use crate::telemetry::reader::ssr_renderer::{ReaderViewportIntent, ReaderViewportSubscription};
 use crate::telemetry::registry::BeaconRegistry;
 use crate::telemetry::ssr_renderer::{SsrPartialEngine, ViewportIntent, ViewportSubscription};
 use crate::telemetry::supervisor::MqttSupervisor;
+use crate::telemetry::types::MacAddress;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -98,18 +100,26 @@ impl TelemetryBroadcaster {
     ) {
         let sub = Arc::new(RwLock::new(ViewportSubscription::new(is_admin)));
         let sub_prod = Arc::clone(&sub);
+        let reg_prod = Arc::clone(&registry);
+        let pin_prod = Arc::new(PinGuard::new(Arc::clone(&registry)));
+        let pin_intent = Arc::clone(&pin_prod);
         let mut prev_hashes: HashMap<&'static str, u64> = HashMap::new();
 
         self.run_coalesced_socket(
             socket,
             user_id,
             move || {
-                sub_prod.write().sync_pinned_mac(&registry);
+                let pinned = {
+                    let mut w = sub_prod.write();
+                    w.sync_pinned_mac(&reg_prod);
+                    w.rssi_mac
+                };
+                pin_prod.sync(pinned);
                 let guard = sub_prod.read();
                 let snapshot = ssr.render_delta(
                     &guard,
                     &fleet,
-                    &registry,
+                    &reg_prod,
                     &aggregator,
                     &supervisor,
                     &mut prev_hashes,
@@ -118,7 +128,12 @@ impl TelemetryBroadcaster {
             },
             move |txt| {
                 if let Ok(intent) = serde_json::from_str::<ViewportIntent>(txt) {
-                    sub.write().apply_intent(intent);
+                    let pinned = {
+                        let mut w = sub.write();
+                        w.apply_intent(intent);
+                        w.rssi_mac
+                    };
+                    pin_intent.sync(pinned);
                 }
             },
         )
@@ -134,13 +149,20 @@ impl TelemetryBroadcaster {
     ) {
         let sub = Arc::new(RwLock::new(ReaderViewportSubscription::new()));
         let sub_prod = Arc::clone(&sub);
+        let pin_prod = Arc::new(PinGuard::new(Arc::clone(&reader.registry)));
+        let pin_intent = Arc::clone(&pin_prod);
         let mut prev_hashes: HashMap<&'static str, u64> = HashMap::new();
 
         self.run_coalesced_socket(
             socket,
             user_id,
             move || {
-                sub_prod.write().sync_pinned_beacon(&reader.registry);
+                let pinned = {
+                    let mut w = sub_prod.write();
+                    w.sync_pinned_beacon(&reader.registry);
+                    w.chart_key
+                };
+                pin_prod.sync(pinned);
                 let guard = sub_prod.read();
                 let snapshot = reader.ssr.render_delta(
                     &guard,
@@ -154,7 +176,12 @@ impl TelemetryBroadcaster {
             },
             move |txt| {
                 if let Ok(intent) = serde_json::from_str::<ReaderViewportIntent>(txt) {
-                    sub.write().apply_intent(intent);
+                    let pinned = {
+                        let mut w = sub.write();
+                        w.apply_intent(intent);
+                        w.chart_key
+                    };
+                    pin_intent.sync(pinned);
                 }
             },
         )
@@ -287,5 +314,67 @@ impl TwoSlotBuffer {
             return Some(m);
         }
         self.slots[1].take()
+    }
+}
+
+trait RawPinTarget: Send + Sync + 'static {
+    type Key: Copy + Eq + Send + 'static;
+    fn pin(&self, key: Self::Key);
+    fn unpin(&self, key: Self::Key);
+}
+
+impl RawPinTarget for BeaconRegistry {
+    type Key = MacAddress;
+    fn pin(&self, key: Self::Key) {
+        self.pin_raw_rssi(key);
+    }
+    fn unpin(&self, key: Self::Key) {
+        self.unpin_raw_rssi(key);
+    }
+}
+
+impl RawPinTarget for ReaderBeaconRegistry {
+    type Key = ReaderBeaconKey;
+    fn pin(&self, key: Self::Key) {
+        self.pin_raw_rssi(key);
+    }
+    fn unpin(&self, key: Self::Key) {
+        self.unpin_raw_rssi(key);
+    }
+}
+
+struct PinGuard<T: RawPinTarget> {
+    target: Arc<T>,
+    current: Mutex<Option<T::Key>>,
+}
+
+impl<T: RawPinTarget> PinGuard<T> {
+    fn new(target: Arc<T>) -> Self {
+        Self {
+            target,
+            current: Mutex::new(None),
+        }
+    }
+
+    fn sync(&self, next: Option<T::Key>) {
+        let mut cur = self.current.lock();
+        if *cur == next {
+            return;
+        }
+        if let Some(prev) = *cur {
+            self.target.unpin(prev);
+        }
+        if let Some(key) = next {
+            self.target.pin(key);
+        }
+        *cur = next;
+    }
+}
+
+impl<T: RawPinTarget> Drop for PinGuard<T> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.current.lock().take() {
+            self.target.unpin(prev);
+        }
     }
 }

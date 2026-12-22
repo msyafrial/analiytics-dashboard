@@ -1184,10 +1184,41 @@ fn calc_moko_acc(raw: u16, scale_factor: i32) -> i32 {
     }
 }
 
+pub fn mv_to_battery_pct(mv: u16) -> u8 {
+    let clamped = i32::from(mv).saturating_sub(2200).clamp(0, 800);
+    ((clamped * 100 + 400) / 800) as u8
+}
+
+pub fn parse_battery_pct(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if let Some(open) = trimmed.find('(')
+        && let Some(pct_str) = trimmed[open + 1..].strip_suffix("%)")
+    {
+        let val = pct_str.trim().parse::<u8>().ok()?;
+        return (val <= 100).then_some(val);
+    }
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let val = pct_str.trim().parse::<u8>().ok()?;
+        return (val <= 100).then_some(val);
+    }
+    if let Some(mv_str) = trimmed.strip_suffix(" mV") {
+        let mv = mv_str.trim().parse::<u16>().ok()?;
+        return (mv > 500).then(|| mv_to_battery_pct(mv));
+    }
+    None
+}
+
+pub fn extract_battery_pct(decoded: &DecodedBeacon) -> Option<u8> {
+    decoded
+        .fields
+        .iter()
+        .find(|f| f.key == "battery")
+        .and_then(|f| parse_battery_pct(f.value.as_str()))
+}
+
 fn format_moko_battery(raw_b: u16) -> CompactString {
     if raw_b > 100 {
-        let clamped = i32::from(raw_b).saturating_sub(2200).clamp(0, 800);
-        let pct = (clamped * 100 + 400) / 800;
+        let pct = mv_to_battery_pct(raw_b);
         format_compact!("{raw_b} mV ({pct}%)")
     } else {
         format_compact!("{raw_b}%")

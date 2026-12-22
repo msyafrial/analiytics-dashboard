@@ -1,6 +1,6 @@
 use crate::telemetry::gateway_fleet::{GatewayFleet, current_epoch_ms};
 use crate::telemetry::realtime_metrics::Window60sStats;
-use crate::telemetry::registry::BeaconRegistry;
+use crate::telemetry::registry::{BeaconRegistry, LOW_BATTERY_THRESHOLD_PCT};
 use crate::telemetry::ring_buffer::CircularRingBuffer;
 use crate::telemetry::types::GatewayKey;
 use ahash::RandomState;
@@ -28,8 +28,9 @@ pub struct KpiSnapshot {
     pub total_gateways: usize,
     pub unique_beacons: usize,
     pub active_5s: usize,
-    pub acceptance_rate: String,
-    pub acceptance_tone: &'static str,
+    pub low_battery_count: usize,
+    pub battery_reported: usize,
+    pub low_battery_tone: &'static str,
     pub throughput_pps: u64,
     pub avg_pps_60s: u64,
     pub dropped_60s: u64,
@@ -213,6 +214,7 @@ impl TelemetryAggregator {
             .map(|r| format!("{r} dBm"))
             .unwrap_or_else(|| String::from("--"));
         let active_5s = registry.active_5s_count(scope, now_ms);
+        let batt = registry.battery_summary(scope, LOW_BATTERY_THRESHOLD_PCT);
 
         match scope {
             [] => {
@@ -224,8 +226,9 @@ impl TelemetryAggregator {
                     total_gateways: fleet.count_total(),
                     unique_beacons: registry.unique_count(&[]),
                     active_5s,
-                    acceptance_rate: win.acceptance_label(),
-                    acceptance_tone: win.acceptance_tone(),
+                    low_battery_count: batt.low_count,
+                    battery_reported: batt.reported_count,
+                    low_battery_tone: batt.tone(),
                     throughput_pps: guard.last_pps,
                     avg_pps_60s: win.avg_pps_60s,
                     dropped_60s,
@@ -252,8 +255,9 @@ impl TelemetryAggregator {
                     total_gateways: 1,
                     unique_beacons: registry.unique_count(scope),
                     active_5s,
-                    acceptance_rate: win.acceptance_label(),
-                    acceptance_tone: win.acceptance_tone(),
+                    low_battery_count: batt.low_count,
+                    battery_reported: batt.reported_count,
+                    low_battery_tone: batt.tone(),
                     throughput_pps: cur_pps,
                     avg_pps_60s: win.avg_pps_60s,
                     dropped_60s,
@@ -287,8 +291,9 @@ impl TelemetryAggregator {
                     total_gateways: selected.len(),
                     unique_beacons: registry.unique_count(selected),
                     active_5s,
-                    acceptance_rate: win.acceptance_label(),
-                    acceptance_tone: win.acceptance_tone(),
+                    low_battery_count: batt.low_count,
+                    battery_reported: batt.reported_count,
+                    low_battery_tone: batt.tone(),
                     throughput_pps: cur_pps,
                     avg_pps_60s: win.avg_pps_60s,
                     dropped_60s,

@@ -1,5 +1,6 @@
 use crate::telemetry::aggregator::{PerfPoint, TelemetryAggregator};
 use crate::telemetry::gateway_fleet::current_epoch_ms;
+use crate::telemetry::proximity::{ProximityConfig, ProximitySeriesPayload};
 use crate::telemetry::reader::aggregator::ReaderAggregator;
 use crate::telemetry::reader::fleet::ReaderFleet;
 use crate::telemetry::reader::registry::{
@@ -47,6 +48,7 @@ pub struct ReaderViewportSubscription {
     pub chart_user_cleared: bool,
     pub rssi_window_sec: u8,
     pub rssi_overlay_all: bool,
+    pub proximity_cfg: ProximityConfig,
     pub combobox_query: CompactString,
 }
 
@@ -69,6 +71,7 @@ impl ReaderViewportSubscription {
             chart_user_cleared: false,
             rssi_window_sec: 60,
             rssi_overlay_all: true,
+            proximity_cfg: ProximityConfig::default(),
             combobox_query: CompactString::const_new(""),
         }
     }
@@ -125,6 +128,26 @@ impl ReaderViewportSubscription {
         if let Some(overlay) = intent.rssi_overlay_all {
             self.rssi_overlay_all = overlay;
         }
+        let mut prox_dirty = false;
+        if let Some(pw) = intent.prox_window_sec {
+            self.proximity_cfg.window_sec = pw;
+            prox_dirty = true;
+        }
+        if let Some(ph) = intent.prox_hysteresis_db {
+            self.proximity_cfg.hysteresis_db = ph;
+            prox_dirty = true;
+        }
+        if let Some(pc) = intent.prox_confirm_sec {
+            self.proximity_cfg.confirm_sec = pc;
+            prox_dirty = true;
+        }
+        if let Some(pf) = intent.prox_fast_switch_db {
+            self.proximity_cfg.fast_switch_db = pf;
+            prox_dirty = true;
+        }
+        if prox_dirty {
+            self.proximity_cfg = self.proximity_cfg.sanitized();
+        }
         if let Some(mq) = intent.mac_combobox_query {
             self.combobox_query = CompactString::from(mq.trim());
         }
@@ -142,6 +165,10 @@ pub struct ReaderViewportIntent {
     pub rssi_mac: Option<String>,
     pub rssi_window_sec: Option<u8>,
     pub rssi_overlay_all: Option<bool>,
+    pub prox_window_sec: Option<u8>,
+    pub prox_hysteresis_db: Option<f32>,
+    pub prox_confirm_sec: Option<u8>,
+    pub prox_fast_switch_db: Option<f32>,
     pub mac_combobox_query: Option<String>,
 }
 
@@ -151,6 +178,7 @@ pub struct ReaderDeltaPayload {
     pub fragments: HashMap<&'static str, String>,
     pub perf_60s: Vec<PerfPoint>,
     pub rssi_series: Option<RssiChartSeriesPayload>,
+    pub proximity_series: Option<ProximitySeriesPayload>,
     pub active_scope: String,
     pub active_tab: &'static str,
 }
@@ -330,12 +358,16 @@ impl ReaderSsrEngine {
         let rssi_series = target_key.map(|k| {
             registry.build_rssi_series(k, sub.rssi_window_sec, scope_ref, sub.rssi_overlay_all)
         });
+        let proximity_series = target_key.map(|k| {
+            registry.build_proximity_series(k, scope_ref, sub.rssi_overlay_all, sub.proximity_cfg)
+        });
 
         ReaderDeltaPayload {
             kind: "telemetry_delta",
             fragments,
             perf_60s: aggregator.perf_series(scope_ref),
             rssi_series,
+            proximity_series,
             active_scope,
             active_tab: sub.active_tab.as_str(),
         }

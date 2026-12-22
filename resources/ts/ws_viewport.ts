@@ -15,6 +15,10 @@ export interface ViewportIntentPayload {
   rssi_mac?: string;
   rssi_window_sec?: number;
   rssi_overlay_all?: boolean;
+  prox_window_sec?: number;
+  prox_hysteresis_db?: number;
+  prox_confirm_sec?: number;
+  prox_fast_switch_db?: number;
   mac_combobox_query?: string;
 }
 
@@ -48,11 +52,61 @@ export interface RssiSeriesPayload {
   curves: ScannerCurve[];
 }
 
+export interface ProximityConfig {
+  window_sec: number;
+  hysteresis_db: number;
+  confirm_sec: number;
+  fast_switch_db: number;
+  stale_after_sec: number;
+  stale_penalty_db: number;
+}
+
+export interface ProximityCurve {
+  node_id: string;
+  color_index: number;
+  last_score: number | null;
+  window_packets: number;
+  points: Array<{ ts_ms: number; score: number | null; packets: number }>;
+}
+
+export interface ProximityWinnerSlot {
+  ts_ms: number;
+  winner: string | null;
+  color_index: number | null;
+  switched: boolean;
+}
+
+export interface ProximityNodeSummary {
+  node_id: string;
+  rank: number;
+  color_index: number | null;
+  is_winner: boolean;
+  last_score: number | null;
+  delta_vs_winner: number | null;
+  window_packets: number;
+  win_secs_60s: number;
+}
+
+export interface ProximitySeriesPayload {
+  mac: string;
+  config: ProximityConfig;
+  visible_slots: number;
+  current_winner: string | null;
+  winner_color_index: number | null;
+  winner_score: number | null;
+  runner_up_delta: number | null;
+  switches_60s: number;
+  winners: ProximityWinnerSlot[];
+  curves: ProximityCurve[];
+  nodes: ProximityNodeSummary[];
+}
+
 export interface DeltaEnvelope {
   kind: 'telemetry_delta' | 'toast';
   fragments?: Record<string, string>;
   perf_60s?: PerfPoint[];
   rssi_series?: RssiSeriesPayload | null;
+  proximity_series?: ProximitySeriesPayload | null;
   active_scope?: string;
   active_tab?: string;
   level?: string;

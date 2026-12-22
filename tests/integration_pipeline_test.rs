@@ -338,13 +338,32 @@ async fn http_auth_rbac_cswsh_and_csv_sanitization(app: Application) -> laravel:
     runtime
         .fleet
         .ensure_gateway(&key.prefix, &key.device_id, current_epoch_ms());
+    runtime.registry.pin_raw_rssi(parsed.mac);
     runtime
         .registry
         .record_accepted(&key, &parsed, decoded, current_epoch_ms());
+    runtime.registry.record_accepted(
+        &key,
+        &parsed,
+        app::telemetry::ble_decoder::decode_ble_frame(&parsed),
+        current_epoch_ms(),
+    );
 
     let csv_resp = app.get("/export/beacons.csv").acting_as(&admin).await;
     csv_resp.assert_ok();
     csv_resp.assert_see("'=CMD");
+
+    runtime.registry.sample_rssi_tick(4, current_epoch_ms());
+    let rssi_xlsx = app
+        .get("/export/rssi.xlsx?scope=ar/gw01&window=60")
+        .acting_as(&admin)
+        .await;
+    rssi_xlsx.assert_ok();
+    rssi_xlsx.assert_download("cubeacon-rssi-chart.xlsx");
+    assert!(
+        rssi_xlsx.text().as_bytes().starts_with(&[0x50, 0x4B]),
+        "expected /export/rssi.xlsx to start with PK ZIP header"
+    );
 
     // /reader route, CSWSH check, worker dispatch from rdr/+ & CRHC3048, and CSV export
     app.get("/reader").acting_as(&admin).await.assert_ok();
@@ -362,6 +381,13 @@ async fn http_auth_rbac_cswsh_and_csv_sanitization(app: Application) -> laravel:
         payload: Bytes::from_static(b"4C679E"),
         received_ms: current_epoch_ms(),
     });
+    runtime
+        .reader
+        .registry
+        .pin_raw_rssi(app::telemetry::reader::registry::ReaderBeaconKey {
+            major: 800,
+            minor: 652,
+        });
     let rdr_sample: [u8; 34] = [
         203, 16, 2, 63, 163, 24, 51, 148, 65, 153, 168, 115, 12, 124, 26, 236, 3, 32, 2, 140, 177,
         197, 255, 71, 52, 99, 54, 55, 57, 101, 56, 109, 70, 215,
@@ -400,6 +426,21 @@ async fn http_auth_rbac_cswsh_and_csv_sanitization(app: Application) -> laravel:
         .acting_as(&admin)
         .await;
     rdr_xlsx.assert_ok();
+
+    runtime
+        .reader
+        .registry
+        .sample_rssi_tick(4, current_epoch_ms());
+    let rdr_rssi_xlsx = app
+        .get("/reader/export/rssi.xlsx?mac=800:652&window=10&overlay=true")
+        .acting_as(&admin)
+        .await;
+    rdr_rssi_xlsx.assert_ok();
+    rdr_rssi_xlsx.assert_download("cubeacon-reader-rssi-chart.xlsx");
+    assert!(
+        rdr_rssi_xlsx.text().as_bytes().starts_with(&[0x50, 0x4B]),
+        "expected /reader/export/rssi.xlsx to start with PK ZIP header"
+    );
 
     app.post("/reader/filters/apply")
         .acting_as(&admin)

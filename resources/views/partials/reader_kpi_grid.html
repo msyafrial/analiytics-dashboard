@@ -8,8 +8,12 @@
     <strong class="kpi-val mono-num">{{ kpi.unique_beacons|format_num }}</strong>
   </article>
   <article class="kpi-card">
-    <span class="kpi-label">Acceptance (60s)</span>
-    <strong class="kpi-val mono-num {{ kpi.acceptance_tone }}">{{ kpi.acceptance_rate }}</strong>
+    <span class="kpi-label">Weak Signal (≤-85)</span>
+    {% if kpi.unique_beacons > 0 %}
+    <strong class="kpi-val mono-num {{ kpi.weak_signal_tone }}">{{ kpi.weak_signal_count|format_num }}<span class="kpi-sub-val"> / {{ kpi.unique_beacons|format_num }}</span></strong>
+    {% else %}
+    <strong class="kpi-val mono-num">--</strong>
+    {% endif %}
   </article>
   <article class="kpi-card">
     <span class="kpi-label">Throughput</span>

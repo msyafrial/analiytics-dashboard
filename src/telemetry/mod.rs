@@ -5,6 +5,7 @@ pub mod filter_engine;
 pub mod frame44;
 pub mod gateway_fleet;
 pub mod mqtt_client;
+pub mod proximity;
 pub mod reader;
 pub mod realtime_metrics;
 pub mod registry;

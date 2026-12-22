@@ -1,7 +1,11 @@
-use crate::telemetry::ble_decoder::DecodedBeacon;
+use crate::telemetry::ble_decoder::{DecodedBeacon, extract_battery_pct};
 use crate::telemetry::filter_engine::DroppedFrameItem;
 use crate::telemetry::frame44::{MqttBleFrame44, Raw44Breakdown};
 use crate::telemetry::gateway_fleet::{GatewaySummaryView, format_ago};
+use crate::telemetry::proximity::{
+    PROX_HISTORY_SLOTS, ProximityConfig, ProximitySeriesPayload, SecRssiHistory,
+    evaluate_proximity_series,
+};
 use crate::telemetry::realtime_metrics::{
     AnalyticsStripView, CoverageStatsView, MixItemView, NodeLoadItemView, RollingRate,
     SignalBandsBuilder, SlidingDropWindow, format_rate_ppm, pct_u8,
@@ -13,13 +17,159 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const MAX_FIFO_TAIL: usize = 30;
 const MAX_DROPPED_TAIL: usize = 10;
 const MAX_SLOTS_PER_BEACON: usize = 6;
 pub const MAX_GATEWAYS_PER_BEACON: usize = 16;
+pub const LOW_BATTERY_THRESHOLD_PCT: u8 = 50;
+const CRITICAL_BATTERY_THRESHOLD_PCT: u8 = 20;
+const RAW_RSSI_RETENTION_MS: u64 = 60_000;
+const MAX_RAW_SAMPLES_PER_PINNED: usize = 10_000;
+const MAX_PINNED_BEACONS: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct RawRssiSample {
+    pub ts_ms: u64,
+    pub node_id: CompactString,
+    pub rssi: i8,
+}
+
+struct PinnedRawEntry {
+    ref_count: usize,
+    samples: VecDeque<RawRssiSample>,
+}
+
+pub(crate) struct PinnedRawStore<K: Eq + std::hash::Hash + Copy> {
+    entries: DashMap<K, PinnedRawEntry, RandomState>,
+    active_count: AtomicUsize,
+    pin_lock: Mutex<()>,
+}
+
+impl<K: Eq + std::hash::Hash + Copy> PinnedRawStore<K> {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: DashMap::with_capacity_and_hasher(MAX_PINNED_BEACONS, RandomState::new()),
+            active_count: AtomicUsize::new(0),
+            pin_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn pin(&self, key: K) {
+        let _guard = self.pin_lock.lock();
+        if let Some(mut entry) = self.entries.get_mut(&key) {
+            entry.ref_count = entry.ref_count.saturating_add(1);
+            return;
+        }
+        if self.entries.len() >= MAX_PINNED_BEACONS {
+            return;
+        }
+        self.entries.insert(
+            key,
+            PinnedRawEntry {
+                ref_count: 1,
+                samples: VecDeque::new(),
+            },
+        );
+        self.active_count
+            .store(self.entries.len(), Ordering::Release);
+    }
+
+    pub(crate) fn unpin(&self, key: K) {
+        let _guard = self.pin_lock.lock();
+        let should_remove = if let Some(mut entry) = self.entries.get_mut(&key) {
+            entry.ref_count = entry.ref_count.saturating_sub(1);
+            entry.ref_count == 0
+        } else {
+            false
+        };
+        if should_remove {
+            self.entries.remove(&key);
+            self.active_count
+                .store(self.entries.len(), Ordering::Release);
+        }
+    }
+
+    pub(crate) fn record(&self, key: K, node_id: CompactString, rssi: i8, now_ms: u64) {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(mut entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        let cutoff = now_ms.saturating_sub(RAW_RSSI_RETENTION_MS);
+        while entry.samples.front().is_some_and(|s| s.ts_ms < cutoff) {
+            entry.samples.pop_front();
+        }
+        while entry.samples.len() >= MAX_RAW_SAMPLES_PER_PINNED {
+            entry.samples.pop_front();
+        }
+        entry.samples.push_back(RawRssiSample {
+            ts_ms: now_ms,
+            node_id,
+            rssi,
+        });
+    }
+
+    pub(crate) fn snapshot_window<F>(
+        &self,
+        key: K,
+        now_ms: u64,
+        window_sec: u8,
+        mut pred: F,
+    ) -> Vec<RawRssiSample>
+    where
+        F: FnMut(&RawRssiSample) -> bool,
+    {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let Some(entry) = self.entries.get(&key) else {
+            return Vec::new();
+        };
+        let window_ms = if window_sec <= 10 {
+            10_000
+        } else {
+            RAW_RSSI_RETENTION_MS
+        };
+        let cutoff = now_ms.saturating_sub(window_ms);
+        entry
+            .samples
+            .iter()
+            .filter(|s| s.ts_ms >= cutoff && pred(s))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn clear_samples(&self) {
+        for mut entry in self.entries.iter_mut() {
+            entry.samples.clear();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatteryHealthSummary {
+    pub low_count: usize,
+    pub critical_count: usize,
+    pub reported_count: usize,
+}
+
+impl BatteryHealthSummary {
+    pub const fn tone(self) -> &'static str {
+        if self.reported_count == 0 {
+            ""
+        } else if self.critical_count > 0 {
+            "tone-bad"
+        } else if self.low_count > 0 {
+            "tone-warn"
+        } else {
+            "tone-good"
+        }
+    }
+}
 const ACTIVE_SCANNER_WINDOW_MS: u64 = 5_000;
 const RSSI_FRESH_HOLD_MS: u64 = 3_000;
 const RSSI_10S_BUCKETS: usize = 41;
@@ -62,6 +212,16 @@ pub fn expand_rssi_ring(
         .collect()
 }
 
+pub(crate) fn has_visible_rssi(
+    ring: &CircularRingBuffer<CompactRssi>,
+    visible_slots: usize,
+) -> bool {
+    let skip = ring.len().saturating_sub(visible_slots);
+    ring.iter_oldest_first()
+        .skip(skip)
+        .any(|sample| sample.to_option().is_some())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RssiBucketPoint {
     pub ts_ms: u64,
@@ -87,6 +247,7 @@ pub struct GatewaySighting {
     last_60s_ms: u64,
     pub rssi_10s: CircularRingBuffer<CompactRssi>,
     pub rssi_60s: CircularRingBuffer<CompactRssi>,
+    pub sec_history: SecRssiHistory,
 }
 
 impl GatewaySighting {
@@ -111,6 +272,7 @@ impl GatewaySighting {
             last_60s_ms: now_ms,
             rssi_10s: CircularRingBuffer::new(RSSI_10S_BUCKETS),
             rssi_60s: CircularRingBuffer::new(RSSI_60S_BUCKETS),
+            sec_history: SecRssiHistory::new(rssi, now_ms),
         };
         s.rssi_10s.push(CompactRssi::from_option(Some(rssi)));
         s.rssi_60s.push(CompactRssi::from_option(Some(rssi)));
@@ -130,6 +292,7 @@ impl GatewaySighting {
         self.acc_250_cnt = self.acc_250_cnt.saturating_add(1);
         self.acc_1s_sum = self.acc_1s_sum.saturating_add(i32::from(rssi));
         self.acc_1s_cnt = self.acc_1s_cnt.saturating_add(1);
+        self.sec_history.record_packet(rssi);
     }
 
     fn sample_250ms(&mut self, now_ms: u64) {
@@ -154,6 +317,7 @@ impl GatewaySighting {
         );
         self.last_60s_ms = now_ms;
         self.rssi_60s.push(CompactRssi::from_option(rssi));
+        self.sec_history.commit_second(now_ms);
     }
 }
 
@@ -198,6 +362,7 @@ pub struct UniqueBeaconEntry {
     pub total_packets: u64,
     pub strongest_gateway: GatewayKey,
     pub best_active_rssi: i8,
+    pub battery_pct: Option<u8>,
     pub by_gateway: HashMap<GatewayKey, GatewaySighting>,
     pub slots: Vec<BeaconSlotRecord>,
 }
@@ -344,6 +509,7 @@ pub struct BeaconRegistry {
     fifo_tail: Mutex<CircularRingBuffer<FifoStreamItem>>,
     dropped_tail: Mutex<CircularRingBuffer<DroppedFrameItem>>,
     latest_frames: DashMap<CompactString, MqttBleFrame44, RandomState>,
+    pinned_raw: PinnedRawStore<MacAddress>,
     global_drops: SlidingDropWindow,
     total_received: AtomicU64,
     total_accepted: AtomicU64,
@@ -363,6 +529,7 @@ impl BeaconRegistry {
             fifo_tail: Mutex::new(CircularRingBuffer::new(MAX_FIFO_TAIL)),
             dropped_tail: Mutex::new(CircularRingBuffer::new(MAX_DROPPED_TAIL)),
             latest_frames: DashMap::with_capacity_and_hasher(1024, RandomState::new()),
+            pinned_raw: PinnedRawStore::new(),
             global_drops: SlidingDropWindow::default(),
             total_received: AtomicU64::new(0),
             total_accepted: AtomicU64::new(0),
@@ -370,6 +537,27 @@ impl BeaconRegistry {
             next_discovery_seq: AtomicU64::new(1),
             max_unique_devices: max_unique_devices.max(32),
         }
+    }
+
+    pub fn pin_raw_rssi(&self, mac: MacAddress) {
+        self.pinned_raw.pin(mac);
+    }
+
+    pub fn unpin_raw_rssi(&self, mac: MacAddress) {
+        self.pinned_raw.unpin(mac);
+    }
+
+    pub fn snapshot_raw_rssi(
+        &self,
+        mac: MacAddress,
+        window_sec: u8,
+        scope: &[GatewayKey],
+        now_ms: u64,
+    ) -> Vec<RawRssiSample> {
+        self.pinned_raw
+            .snapshot_window(mac, now_ms, window_sec, |s| {
+                scope.is_empty() || scope.iter().any(|k| k.composite() == s.node_id)
+            })
     }
 
     pub fn record_received(&self, count: u64) {
@@ -392,6 +580,9 @@ impl BeaconRegistry {
         let fifo_raw_key = compact_str::format_compact!("fifo#{mac_str}");
         self.latest_frames.insert(raw_key.clone(), *frame);
         self.latest_frames.insert(fifo_raw_key.clone(), *frame);
+
+        self.pinned_raw
+            .record(frame.mac, gateway_key.composite(), frame.rssi.0, now_ms);
 
         let item = build_fifo_item(seq, gateway_key, frame, &decoded, &raw_key, now_ms);
         self.fifo_tail.lock().push(item);
@@ -434,6 +625,7 @@ impl BeaconRegistry {
         self.fifo_tail.lock().clear();
         self.dropped_tail.lock().clear();
         self.latest_frames.clear();
+        self.pinned_raw.clear_samples();
         self.global_drops.reset();
         self.total_received.store(0, Ordering::Relaxed);
         self.total_accepted.store(0, Ordering::Relaxed);
@@ -608,6 +800,25 @@ impl BeaconRegistry {
             }
         }
         (count > 0).then(|| (sum / count) as i32)
+    }
+
+    pub fn battery_summary(&self, scope: &[GatewayKey], threshold_pct: u8) -> BatteryHealthSummary {
+        let mut summary = BatteryHealthSummary::default();
+        for entry in self.entries.iter() {
+            if !scope.is_empty() && !scope.iter().any(|gw| entry.by_gateway.contains_key(gw)) {
+                continue;
+            }
+            if let Some(pct) = entry.battery_pct {
+                summary.reported_count += 1;
+                if pct <= threshold_pct {
+                    summary.low_count += 1;
+                }
+                if pct <= CRITICAL_BATTERY_THRESHOLD_PCT {
+                    summary.critical_count += 1;
+                }
+            }
+        }
+        summary
     }
 
     pub fn fifo_snapshot(
@@ -941,15 +1152,19 @@ impl BeaconRegistry {
         let mut sightings: Vec<&GatewaySighting> = entry
             .by_gateway
             .values()
-            .filter(|s| scope_matches(scope, &s.gateway_key))
+            .filter(|s| {
+                let ring = if is_fast { &s.rssi_10s } else { &s.rssi_60s };
+                scope_matches(scope, &s.gateway_key) && has_visible_rssi(ring, visible_slots)
+            })
             .collect();
         sightings.sort_by_key(|a| {
             (
+                std::cmp::Reverse(a.last_rssi),
                 std::cmp::Reverse(a.pkt_count),
                 a.gateway_key.composite().to_owned(),
             )
         });
-        let limit = if scope.is_empty() { 4 } else { 8 };
+        let limit = if scope.is_empty() { 5 } else { 8 };
         let mut selected: Vec<&GatewaySighting> = sightings.into_iter().take(limit).collect();
         selected.sort_by(|a, b| a.gateway_key.cmp(&b.gateway_key));
 
@@ -960,7 +1175,7 @@ impl BeaconRegistry {
         let mut all_cnt: i64 = 0;
         let mut primary_last: Option<i8> = None;
 
-        for (idx, s) in selected.into_iter().enumerate() {
+        for s in selected {
             let pts: Vec<RssiBucketPoint> = if is_fast {
                 expand_rssi_ring(&s.rssi_10s, s.last_10s_ms, 250)
             } else {
@@ -972,7 +1187,8 @@ impl BeaconRegistry {
             let mut win_cnt: i64 = 0;
             let mut last_valid: Option<i8> = None;
 
-            for p in &pts {
+            let vis_start = pts.len().saturating_sub(visible_slots);
+            for p in &pts[vis_start..] {
                 if let Some(val) = p.rssi {
                     last_valid = Some(val);
                     win_min = Some(win_min.map_or(val, |m| m.min(val)));
@@ -980,6 +1196,9 @@ impl BeaconRegistry {
                     win_sum += i64::from(val);
                     win_cnt += 1;
                 }
+            }
+            if win_cnt == 0 {
+                continue;
             }
 
             if primary_last.is_none() {
@@ -993,15 +1212,11 @@ impl BeaconRegistry {
             }
             all_sum += win_sum;
             all_cnt += win_cnt;
-            let avg = if win_cnt > 0 {
-                (win_sum / win_cnt) as i32
-            } else {
-                i32::from(s.last_rssi)
-            };
+            let avg = (win_sum / win_cnt) as i32;
 
             curves.push(ScannerRssiCurve {
                 gateway_key: s.gateway_key.composite().to_string(),
-                color_index: idx,
+                color_index: curves.len(),
                 points: pts,
                 last_rssi: last_valid.unwrap_or(s.last_rssi),
                 min_rssi: win_min.unwrap_or(s.min_rssi),
@@ -1021,6 +1236,37 @@ impl BeaconRegistry {
             avg_rssi: (all_cnt > 0).then(|| (all_sum / all_cnt) as i32),
             curves,
         }
+    }
+
+    pub fn build_proximity_series(
+        &self,
+        mac: MacAddress,
+        scope: &[GatewayKey],
+        cfg: ProximityConfig,
+    ) -> ProximitySeriesPayload {
+        let Some(entry) = self.entries.get(&mac) else {
+            return evaluate_proximity_series(mac.to_string(), Vec::new(), cfg);
+        };
+
+        let sightings: Vec<&GatewaySighting> = entry
+            .by_gateway
+            .values()
+            .filter(|s| {
+                scope_matches(scope, &s.gateway_key)
+                    && has_visible_rssi(&s.rssi_60s, PROX_HISTORY_SLOTS)
+            })
+            .collect();
+        let inputs = sightings
+            .into_iter()
+            .map(|s| {
+                (
+                    s.gateway_key.composite().to_string(),
+                    s.sec_history.buckets_oldest_first(),
+                    s.sec_history.last_ts_ms(),
+                )
+            })
+            .collect();
+        evaluate_proximity_series(mac.to_string(), inputs, cfg)
     }
 
     pub fn export_snapshot(&self, scope: &[GatewayKey]) -> Vec<UniqueBeaconEntry> {
@@ -1050,6 +1296,7 @@ impl BeaconRegistry {
             self.evict_one_tiered_lru();
         }
 
+        let decoded_batt = extract_battery_pct(decoded);
         let mut entry = self.entries.entry(frame.mac).or_insert_with(|| {
             let discovery_seq = self.next_discovery_seq.fetch_add(1, Ordering::Relaxed);
             UniqueBeaconEntry {
@@ -1061,6 +1308,7 @@ impl BeaconRegistry {
                 total_packets: 0,
                 strongest_gateway: gateway_key.clone(),
                 best_active_rssi: frame.rssi.0,
+                battery_pct: decoded_batt,
                 by_gateway: HashMap::new(),
                 slots: Vec::with_capacity(2),
             }
@@ -1070,6 +1318,9 @@ impl BeaconRegistry {
         entry.total_packets = entry.total_packets.saturating_add(1);
         if decoded.protocol != ProtocolKind::Raw {
             entry.primary_protocol = decoded.protocol;
+        }
+        if let Some(pct) = decoded_batt {
+            entry.battery_pct = Some(pct);
         }
 
         insert_gateway_sighting_bounded(&mut entry.by_gateway, gateway_key, frame.rssi.0, now_ms);

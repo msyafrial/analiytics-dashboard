@@ -1,5 +1,6 @@
 use crate::telemetry::aggregator::{PerfPoint, TelemetryAggregator};
 use crate::telemetry::gateway_fleet::{GatewayFleet, current_epoch_ms};
+use crate::telemetry::proximity::{ProximityConfig, ProximitySeriesPayload};
 use crate::telemetry::registry::{
     BeaconRegistry, RssiChartSeriesPayload, UniqueIbeaconPageQuery, UniquePageQuery,
 };
@@ -48,6 +49,7 @@ pub struct ViewportSubscription {
     pub rssi_mac: Option<MacAddress>,
     pub rssi_user_cleared: bool,
     pub rssi_window_sec: u8,
+    pub proximity_cfg: ProximityConfig,
     pub mac_combobox_query: CompactString,
     pub is_admin: bool,
 }
@@ -67,6 +69,7 @@ impl ViewportSubscription {
             rssi_mac: None,
             rssi_user_cleared: false,
             rssi_window_sec: 60,
+            proximity_cfg: ProximityConfig::default(),
             mac_combobox_query: CompactString::const_new(""),
             is_admin,
         }
@@ -154,6 +157,26 @@ impl ViewportSubscription {
         if let Some(win) = intent.rssi_window_sec {
             self.rssi_window_sec = if win <= 10 { 10 } else { 60 };
         }
+        let mut prox_dirty = false;
+        if let Some(pw) = intent.prox_window_sec {
+            self.proximity_cfg.window_sec = pw;
+            prox_dirty = true;
+        }
+        if let Some(ph) = intent.prox_hysteresis_db {
+            self.proximity_cfg.hysteresis_db = ph;
+            prox_dirty = true;
+        }
+        if let Some(pc) = intent.prox_confirm_sec {
+            self.proximity_cfg.confirm_sec = pc;
+            prox_dirty = true;
+        }
+        if let Some(pf) = intent.prox_fast_switch_db {
+            self.proximity_cfg.fast_switch_db = pf;
+            prox_dirty = true;
+        }
+        if prox_dirty {
+            self.proximity_cfg = self.proximity_cfg.sanitized();
+        }
         if let Some(mq) = intent.mac_combobox_query {
             self.mac_combobox_query = CompactString::from(mq.trim());
         }
@@ -174,6 +197,10 @@ pub struct ViewportIntent {
     pub toggle_raw: Option<String>,
     pub rssi_mac: Option<String>,
     pub rssi_window_sec: Option<u8>,
+    pub prox_window_sec: Option<u8>,
+    pub prox_hysteresis_db: Option<f32>,
+    pub prox_confirm_sec: Option<u8>,
+    pub prox_fast_switch_db: Option<f32>,
     pub mac_combobox_query: Option<String>,
 }
 
@@ -183,6 +210,7 @@ pub struct TelemetryDeltaPayload {
     pub fragments: HashMap<&'static str, String>,
     pub perf_60s: Vec<PerfPoint>,
     pub rssi_series: Option<RssiChartSeriesPayload>,
+    pub proximity_series: Option<ProximitySeriesPayload>,
     pub active_scope: String,
     pub active_tab: &'static str,
 }
@@ -425,12 +453,15 @@ impl SsrPartialEngine {
             .or_else(|| MacAddress::parse(&selected_mac_str).ok());
         let rssi_series =
             target_rssi_mac.map(|m| registry.build_rssi_series(m, sub.rssi_window_sec, scope_ref));
+        let proximity_series = target_rssi_mac
+            .map(|m| registry.build_proximity_series(m, scope_ref, sub.proximity_cfg));
 
         TelemetryDeltaPayload {
             kind: "telemetry_delta",
             fragments,
             perf_60s: aggregator.perf_series(scope_ref),
             rssi_series,
+            proximity_series,
             active_scope,
             active_tab: sub.active_tab.as_str(),
         }

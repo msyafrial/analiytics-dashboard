@@ -74,10 +74,10 @@
     </article>
 
     <article class="panel-card chart-panel">
-      <div class="panel-head compact-head">
+      <div class="panel-head compact-head rssi-head">
         <div class="rssi-controls-left">
           <h2 class="panel-title">Multi-Reader RSSI Overlay</h2>
-          <div class="combobox-wrap" id="macComboboxWrap">
+          <div class="combobox-wrap combobox-sm" id="macComboboxWrap">
             <input type="text" id="macSearchInput" class="combobox-input mono-num" placeholder="Select Major:Minor..."
               autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false"
               data-gramm="false">
@@ -89,8 +89,8 @@
             <button type="button" class="seg-btn" data-act="rssi-window" data-win="10">10s</button>
             <button type="button" class="seg-btn is-active" data-act="rssi-window" data-win="60">60s</button>
           </div>
-          <button type="button" class="seg-btn is-active" id="rssiOverlayToggle" data-act="rssi-overlay">All
-            Readers</button>
+          <button type="button" class="seg-btn seg-pill is-active" id="rssiOverlayToggle" data-act="rssi-overlay">All Readers</button>
+          <a href="/reader/export/rssi.xlsx?window=60&amp;overlay=true" id="rssiExportBtn" data-export-base="/reader/export/rssi.xlsx" data-export-overlay="true" class="btn-secondary btn-sm" title="Export RSSI Chart (Excel)" aria-label="Export RSSI Chart (Excel)"><svg class="ico-sm"><use href="#i-download"/></svg><span>Excel</span></a>
         </div>
       </div>
       <div class="rssi-meta-strip" id="rssiStatsStrip">
@@ -100,6 +100,44 @@
         <canvas id="rssiChartCanvas" class="telemetry-canvas" height="196"></canvas>
         <div class="chart-tooltip" id="rssiChartTooltip" hidden></div>
       </div>
+    </article>
+  </section>
+
+  <section class="proximity-section">
+    <article class="panel-card chart-panel proximity-panel">
+      <div class="panel-head compact-head prox-head">
+        <h2 class="panel-title">Nearest Reader Analysis (1Hz)</h2>
+        <div class="prox-controls">
+          <label class="prox-field" for="proxWindowInput">
+            <span>Window</span>
+            <input type="number" id="proxWindowInput" class="prox-input mono-num" min="1" max="15" step="1" value="5" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
+            <span class="prox-unit">s</span>
+          </label>
+          <label class="prox-field" for="proxHystInput">
+            <span>Hyst</span>
+            <input type="number" id="proxHystInput" class="prox-input mono-num" min="0" max="15" step="0.5" value="2.5" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
+            <span class="prox-unit">dB</span>
+          </label>
+          <label class="prox-field" for="proxConfirmInput">
+            <span>Confirm</span>
+            <input type="number" id="proxConfirmInput" class="prox-input mono-num" min="1" max="10" step="1" value="2" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
+            <span class="prox-unit">s</span>
+          </label>
+          <label class="prox-field" for="proxFastInput">
+            <span>Fast</span>
+            <input type="number" id="proxFastInput" class="prox-input mono-num" min="2" max="25" step="1" value="8" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" data-ms-editor="false" data-gramm="false">
+            <span class="prox-unit">dB</span>
+          </label>
+        </div>
+      </div>
+      <div class="rssi-meta-strip" id="proxStatsStrip">
+        <span class="mono-num">Waiting for 1s sliding-window samples</span>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="proxChartCanvas" class="telemetry-canvas" height="210" data-node-label="Nearest" data-node-col="Reader ID"></canvas>
+        <div class="chart-tooltip" id="proxChartTooltip" hidden></div>
+      </div>
+      <div class="prox-table-wrap" id="proxNodesTable" hidden></div>
     </article>
   </section>
 
